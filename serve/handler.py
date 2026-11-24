@@ -63,8 +63,6 @@ OWN_PAGE_ROUTES = {
     "/load": "the model can be loaded or unloaded",
     "/v1/load": "the model can be loaded or unloaded",
     "/v1/unload": "the model can be loaded or unloaded",
-    "/models/load": "the model can be loaded or unloaded",
-    "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
@@ -72,6 +70,10 @@ OWN_PAGE_ROUTES = {
     "/v1/cache/clear": "the conversation cache can be emptied",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
+# llama.cpp's paths outside /v1 that its web UI calls from its own site: CORS covers them too
+CORS_PATHS = ("/props", "/models", "/models/load", "/models/unload", "/models/sse", "/slots", "/tools")
+# llama-server's answer on /tools when it runs no tools itself: the app then stops asking. Basalt never runs a tool.
+TOOLS_DISABLED = {"error": {"code": 403, "type": "feature_disabled", "message": "this feature is disabled"}}
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # The longest a connection may stay silent before its handler thread gives it up. Without one, a client whose
 # connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
@@ -85,13 +87,14 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
 # listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
 # listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
-# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
-# checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
+# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. llama.cpp's
+# /models/load and /models/unload are its chat app's API, beside /props and /models/sse, so they answer on the API one.
+# The health checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
+    "/load", "/unload", "/sleep", "/wake",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
@@ -267,8 +270,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
 
         def _cors(self):
-            """CORS headers, only for /v1/* and a listed origin or, with split ports, the server's own page."""
-            if not self.path.split("?")[0].startswith("/v1/"):
+            """CORS headers, only for /v1/*, llama.cpp's CORS_PATHS and a listed origin or, with split ports, the server's own page."""
+            path = self.path.split("?")[0]
+            if not (path.startswith("/v1/") or path.rstrip("/") in CORS_PATHS):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
             if "*" in shared.cors_origins:
@@ -279,7 +283,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             # echo the requested headers: "*" does not cover Authorization
             asked = (self.headers.get("Access-Control-Request-Headers") or "").strip()
             if not asked or len(asked) > 4096 or not _CORS_HEADER_RE.fullmatch(asked):
@@ -504,6 +508,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     models = router.models()
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
+            elif path == "/models/sse":                          # before /models/{id}: no model is named "sse"
+                if self._authorized():
+                    def write(data):
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                    router.model_feed().stream(self._sse, write)    # subscribed before the client sees the headers
             elif path.startswith("/v1/models/") or path.startswith("/models/"):
                 if self._authorized():
                     self._one_model(path.split("/models/", 1)[1])
@@ -522,6 +532,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
+            elif path == "/tools":
+                if self._authorized():
+                    self._json(403, TOOLS_DISABLED)
             else:
                 family = unimplemented_family(path)           # a GET on an unserved family, like the POSTs beside it
                 if family is None:
@@ -541,6 +554,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
+                return
+            if path in ("/models/load", "/models/unload") and not self._control_origin():
                 return
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
@@ -570,8 +585,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._end_request()
                 return
             try:
-                body_limit = CONTROL_BODY_MAX if own_what is not None else None
-                req = json.loads(self._body(body_limit) or b"{}")
+                control = own_what is not None or path in ("/models/load", "/models/unload")
+                body = self._body(CONTROL_BODY_MAX if control else None)
+                if path == "/tools":                         # any body: no tool is run
+                    self._json(403, TOOLS_DISABLED)
+                    return
+                req = json.loads(body or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path in ("/sleep", "/wake"):
@@ -597,7 +616,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
-                if path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload"):
+                if path in ("/v1/load", "/v1/unload"):
                     if req.get("model") is not None:
                         router.await_model(req["model"])
                     target = router.shown() if req.get("model") is None else router.service_for(req["model"])
@@ -605,7 +624,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(404, {"error": {"message": "model not found"}})
                         return
                     self.svc = target
-                    if path in ("/v1/unload", "/models/unload"):
+                    if path == "/v1/unload":
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
@@ -667,6 +686,27 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         shown.started_at = time.time()
                         shown._save_totals()
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
+                    return
+                if path in ("/models/load", "/models/unload"):
+                    self._model_control(path, req)
+                    return
+                if path == "/models":                        # llama-server downloads a model here
+                    self._json(501, {"error": {"code": 501, "type": "not_supported_error", "message":
+                                     "basalt does not download models; list them in the configuration"}})
+                    return
+                if path == "/v1/streams/lookup":             # no stream is kept for a client to resume
+                    self._json(200, [])
+                    return
+                if path == "/v1/chat/completions/control":   # llama.cpp's name for answer now
+                    if req.get("action") != "reasoning_end":
+                        raise ValueError("action: only reasoning_end is supported")
+                    rid = req.get("id")
+                    if not isinstance(rid, str) or not rid:
+                        raise ValueError("id: the request's id")
+                    try:
+                        self._json(200, {"success": True, **router.live.answer_now(rid, None)})
+                    except AnswerNowRefused as e:
+                        self._json(e.status, {**e.body(), "success": False})
                     return
                 if path == "/v1/answer_now":
                     rid = req.get("request_id")
@@ -792,6 +832,57 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 pass
             finally:
                 self._end_request()
+
+        def do_DELETE(self):
+            path = request_path(self.path)
+            if not _serves(path, surface):
+                return self._json(404, {"error": {"message": "not found"}})
+            if not self._authorized():
+                return
+            if path == "/v1/stream":                         # no stream is kept, so there is none to drop
+                self._json(200, {"success": True})
+            elif path == "/models":
+                self._json(501, {"error": {"code": 501, "type": "not_supported_error",
+                                           "message": "basalt does not delete model files"}})
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def _model_control(self, path, req):
+            """llama-server's POST /models/load and /models/unload. A load is queued and answered at once; GET
+            /models/sse reports its progress. A model already in the asked state answers success too, and the feed
+            sends its status again: the client's view was out of date."""
+            if req.get("model") is not None:
+                router.await_model(req["model"])        # a model still being registered is waited for, bounded
+            target = router.service_for(req.get("model"))
+            if target is None:
+                self._json(404, {"error": {"code": 404, "type": "not_found_error", "message": "model not found"}})
+                return
+            if path == "/models/load":
+                if req.get("extra_args"):
+                    raise ValueError("extra_args: basalt takes no per-load arguments")
+                if router.entry(target)["status"]["value"] in ("loaded", "loading"):
+                    self._repeat(target)
+                else:
+                    router.load_soon(target)
+                self._json(200, {"success": True})
+                return
+            try:
+                result = router.unload(target)              # a parked model is ended without waking it
+            except EngineStuck as e:
+                self._json(503, {"error": {"code": 503, "type": "unavailable_error", "message": str(e)}})
+                return
+            if result == "busy":
+                self._json(409, {"error": {"code": 409, "type": "model_busy", "message": "a request is running or queued"}})
+            elif result == "unsupported":
+                self._json(400, {"error": {"code": 400, "type": "invalid_request_error",
+                                           "message": "this engine cannot be unloaded"}})
+            else:
+                self._repeat(target)
+                self._json(200, {"success": True})
+
+        def _repeat(self, target):
+            if router.feed is not None:
+                router.feed.repeat(target.model)
 
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:
