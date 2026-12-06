@@ -200,7 +200,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         q.role = "peer";
         q.free = ask.cards[1].free;
         q.total = ask.cards[1].total;
-        q.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) * kMiB;
+        q.reserve = (uint64_t) std::max(o.peer_reserve_for(0), 128) * kMiB;   // the first peer's
         q.runtime = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) + (o.prefill_chunk > 0 ? prefill::Prefill::peer_bytes(o.prefill_chunk, q.device) : 0);
         const int64_t peer_room = (int64_t) q.free - (int64_t) (q.reserve + q.runtime);
         // the experts the main card lacks, then copies of its coldest (those the elastic KV takes first), as many as the
