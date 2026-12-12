@@ -98,13 +98,14 @@ residuals, and hybrid attention:
 `gpu` names 1 to 4 cards ([GPUs](../configuration/gpus.md)):
 
 - **One card (`"gpu": "0"`):** dense weights, KV cache, and the hottest routed experts sit on GPU 0; the remaining experts live
-  in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels) in parallel with GPU 0.
+  in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels, or AVX2 / AVX-VNNI / AVX-512
+  STQ `PAIR1` kernels) in parallel with GPU 0.
 - **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 4 cards (main + 3 peers) for both MXFP4 and STQ `v8` packs. Each peer
   holds a contiguous block of MoE layers' experts (256-byte-aligned compact per-expert slots on STQ `v8`), computes its resident
   experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and splits prompt MoE work via `PeerShare`
   (MXFP4, with cross-layer `PeerShare::prepare()` read-ahead) or parallel `StqPeerPrefill` (STQ `v8`, with rate-balanced RAM
   splitting and FP16 activation transfer for chunks `>= 64` tokens). Best for strongly asymmetric pairs (such as a large main card
-  with a smaller/slower peer) or 3 to 4 cards.
+  with a smaller/slower peer), 3 to 4 cards, or long-context STQ prefill.
 - **Split (`"gpu": "0,1", "gpu-mode": "split"`):** two-card layer split. Card 0 runs embeddings and layers `0..cut-1`, Card 1 runs
   layers `cut..42` together with the output head, sampling, and the DSpark drafter (`cut <= 40` when drafting); each card runs its
   own expert tier and `DecodeMoe` graph over one shared CPU expert pool, and the 4-stream mHC state crosses the cut via P2P (or
@@ -183,17 +184,21 @@ The model runs one slot and takes no slot flag (`--max-running`).
 | **DSpark Draft Latency** | **4.27 ms** | `conv --spec 3` |
 | **CPU MXFP4 Kernel (1-thread, 2-tok down)** | **700 µs (8.95 GB/s)** | **8.3×** vs. ggml (`5805 µs`), bitwise `memcmp == 0` |
 
-### STQ-Trellis `2.500 bpw` (`--kv fp8`, `--gpu 0,1 --gpu-mode split`, lossless routing)
+### STQ-Trellis `2.500 bpw` (`--kv fp8`, lossless routing: 1-GPU, `peer`, and `split`)
 
-Measured on the same 2× RTX 5070 Ti (`16 GB` each, `300 W`) + 192 GB DDR5-6200 machine (same build, `--max-context 32768 --seed 42`):
+Measured on the same 2× RTX 5070 Ti (`16 GB` each, `300 W`) + 192 GB DDR5-6200 machine (same build, `--max-context 32768 --pool-workers 20 --seed 42`):
 
-| Metric | MXFP4 (`155.27 GiB`, `peer`) | STQ `2.500 bpw` (`100.64 GiB`, `split`) | Delta |
-|---|---:|---:|---:|
-| Routed experts | `133.88 GiB` | `79.24 GiB` | `-40.8%` (`-54.64 GiB`) |
-| VRAM expert slots | `672` (GPU 0) | `4,916` (GPU 0 + GPU 1) | `7.3×` |
-| Load time (weights / READY) | `50–68 s / 54–73 s` | `24 s / 29 s` | `-52%` to `-65%` |
-| `pp8192` | `1,217 t/s` | **`1,193 t/s`** | `-2.0%` |
-| `pp16384` | `751 t/s` | **`1,335 t/s`** | `+78%` |
-| `tg conv` | `40.9 t/s` | **`59.2 t/s`** | `+45%` |
-| `tg struct` | `80.9 t/s` | **`147.9 t/s`** | `+83%` |
-| `tg prose` | `45.4 t/s` | **`70.1 t/s`** | `+54%` |
+| Metric | MXFP4 (`155.27 GiB`, `peer`) | STQ `2.500 bpw` (`1-GPU`) | STQ `2.500 bpw` (`peer`) | STQ `2.500 bpw` (`split`) |
+|---|---:|---:|---:|---:|
+| Routed experts | `133.88 GiB` | `79.24 GiB` | `79.24 GiB` | `79.24 GiB` |
+| Loaded (RAM + VRAM) | `152.6 GiB` | `98.0 GiB` | `98.0 GiB` | `98.0 GiB` |
+| VRAM experts (total) | `3,066` (`714` + `2,352`) | — | `4,830` (`1,092` + `3,738`) | `4,896` (`2,740` + `2,156`) |
+| `pp512` | — | `272 t/s` | **`317 t/s`** | — |
+| `pp2048` | — | `681 t/s` | **`779 t/s`** | — |
+| `pp8192` | `1,224.5 t/s` | — | **`1,367 t/s`** | `1,218 t/s` |
+| `pp16384` | `751 t/s`\* | — | **`1,425 t/s`** | `1,342 t/s` |
+| `tg conv` | `41.4 t/s` | `35.4 t/s` | `54.6 t/s` | **`61.0 ± 1 t/s`** (`-r 3`) |
+| `tg struct` | `81.9 t/s` | `66.4 t/s` | `88.1 t/s` | **`149.8 ± 1 t/s`** (`-r 3`) |
+| `tg prose` | `45.1 t/s` | `44.8 t/s` | `63.5 t/s` | **`70.8 ± 0 t/s`** (`-r 3`) |
+
+\* MXFP4 `pp16384` from the earlier `basalt-bench` baseline table above; `pp8192` and `tg` values in the MXFP4 column are the 2-run candidate means (`B1`/`B2`) from the matching 4-run ABBA verification. On two symmetric 16 GB cards, `--gpu-mode peer` leads on long-context STQ prefill (`+12.2%` at `pp8192`, `+6.2%` at `pp16384` over `split`, and `+54%` `tg conv` / `+33%` `tg struct` / `+42%` `tg prose` over 1-GPU), while `--gpu-mode split` leads on decode (`tg conv` `61.0` vs. `54.6 t/s`, `tg struct` `149.8` vs. `88.1 t/s`, `tg prose` `70.8` vs. `63.5 t/s`).
