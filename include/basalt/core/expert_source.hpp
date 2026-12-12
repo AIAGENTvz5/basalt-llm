@@ -92,6 +92,14 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes);
 bool derived_pin_budget_allowed(bool pin, uint64_t budget_bytes, bool bounded_registration);
 bool budget_drops_lend(bool what_fits, bool derived_pin_budget, bool pin, uint64_t budget_bytes);
 
+/// The share of the machine's total physical RAM a derived pin budget may take.
+inline constexpr uint64_t kDerivedPinCapPercent = 45;
+
+/// The room a derived pin budget may take: ram_tier_room of the RAM available, capped at kDerivedPinCapPercent of the
+/// machine's total physical RAM (`total_bytes` = 0: no total reading, the room stands).  The cap is an empirical guard,
+/// not a documented page-lock limit: it comes from one measured box (see the caller).
+uint64_t derived_pin_room(uint64_t available_bytes, uint64_t total_bytes, uint64_t headroom_bytes, bool pin);
+
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out);

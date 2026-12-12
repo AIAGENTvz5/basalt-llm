@@ -118,14 +118,19 @@ bool FileExpertSource::plan_cache_complement(
     bool forced_budget = false;
     if (detail::derived_pin_budget_allowed(pin, budget_bytes, basalt::platform::kBoundHostRegistration)) {
         // A page-locked complement is bounded by what the machine will really pin, budget or not.  Free RAM times the
-        // driver's tracking is not that bound: on a 126 GiB Windows box a 64.37 GiB pin was accepted and then left the
-        // allocations that follow (a peer card's streams) to fail.  Half the machine is the ceiling pinned memory is
-        // meant to stay under, and every Windows box this ships to has the same page-lock ceiling.
+        // driver's tracking is not that bound: on a measured 126 GiB Windows box a 60 GiB pin started, while 62.81 and
+        // 64.37 GiB left the allocations that follow (a peer card's streams) to fail.  45% of the machine's RAM is a
+        // conservative guard built from that reading, not a documented or universal page-lock limit, so it applies
+        // only where host registration is bounded (kBoundHostRegistration, i.e. Windows).
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
-            uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
             const uint64_t total = basalt::platform::total_physical_memory();
-            if (total > 0) room = std::min(room, total * 45 / 100);
+            const uint64_t room = detail::derived_pin_room(physical, total, headroom_bytes, pin);
+            basalt::log::info("basalt",
+                              "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %d%% of the %.2f GiB "
+                              "the machine has, within the %.2f GiB free",
+                              (double) room / 1073741824.0, (int) detail::kDerivedPinCapPercent,
+                              (double) total / 1073741824.0, (double) physical / 1073741824.0);
             budget_bytes = room;
             derived_pin_budget = true;
             budgeted = true;   // ranks and packs to that room, as a --resident-budget-gib start does
