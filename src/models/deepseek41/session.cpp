@@ -161,12 +161,15 @@ bool Session::init_card(int card, std::string& err) {
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
     // the drafter's feature rows on every card whose target layers tap them
     const uint64_t logits_b = card == head_ ? ((uint64_t) g_.n_vocab * W * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
+    const uint64_t head_q8_b =
+        card == head_ ? ((uint64_t) kernels::native_q8_1_bytes((int) n, W) + 255) & ~(uint64_t) 255 : 0;
     const uint64_t dfeat_b = drafter_ ? (uint64_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float) : 0;
-    op_[card] = make_kernel_ops(m_, err, card, logits_b + dfeat_b);
+    op_[card] = make_kernel_ops(m_, err, card, logits_b + head_q8_b + dfeat_b);
     ops_ = op_[card].get();
     if (!ops_) return false;
     if (logits_b) logits_ = (float*) ops_->fixed_extra();
-    if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b);
+    if (head_q8_b) head_q8_ = (uint8_t*) ops_->fixed_extra() + logits_b;
+    if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b + head_q8_b);
     const EngramInfo& en = m_.pack().engram;
     const size_t cols = (size_t) en.hash.n_cols() * 256;
     // the card's window rows, made by the first session on it
@@ -187,6 +190,10 @@ bool Session::init_card(int card, std::string& err) {
             uint8_t* ws = nullptr;
             ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
             w->am_ws = ws;
+            uint8_t* vws = nullptr;
+            ok = ok && w->buf(vws, kernels::q6k_vhead_scratch_bytes()) &&
+                 cudaMemset(vws, 0, kernels::q6k_vhead_scratch_bytes()) == cudaSuccess;
+            w->vhead_ws = vws;
         }
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
             float* kv = nullptr;
@@ -228,6 +235,7 @@ bool Session::init_card(int card, std::string& err) {
         lp_buf_ = wr.lp_buf;
         am_dev_ = wr.am_dev;
         am_ws_ = wr.am_ws;
+        vhead_ws_ = wr.vhead_ws;
     }
     for (size_t k = 0; ok && k < en.layers.size(); ++k) {
         float* d = nullptr;

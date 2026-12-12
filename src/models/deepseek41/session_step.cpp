@@ -410,7 +410,15 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
     dump("result_norm", -1, pos, normed_, n * sizeof(float));
     const DevTensor* head = m_.tensor("output.weight");
-    dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+    if (can_use_vhead(T, logits_out != nullptr)) {
+        kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
+        kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, vhead_ws_, st);
+        head_approx_ = true;
+    } else {
+        dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+        head_approx_ = false;
+    }
+    head_rows_n_ = T;
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     if (T > 1) {
         if (draw_kernel_) {

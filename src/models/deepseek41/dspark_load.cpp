@@ -255,8 +255,10 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     }
     const int head_dev = main.card_device(main.head_card());
     head.type = h->type;
+    const size_t V = (size_t) main.geo().n_vocab;
     if (device == head_dev) {
         head.p = h->ptr;
+        head_on_main = true;
     } else {
         if (!alloc(&head.p, h->bytes)) {
             err = "dspark: out of device memory (output matrix)";
@@ -270,12 +272,17 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         it.device = dev;
         it.count = 0;
         reads->add(it);
+        if (head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
+            if (!alloc(&owned_vproxy, kernels::q6k_vproxy_bytes(kN, (int64_t) V))) {
+                owned_vproxy = nullptr;
+                cudaGetLastError();
+            }
+        }
     }
     mask_emb.resize(kN);
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
 
     // scratch
-    const size_t V = (size_t) main.geo().n_vocab;
     float tab[kRopePairs];
     rope_freq_table(RopeParams{}, tab);
     if (!upload(tab, sizeof(tab), (void**) &freq)) return false;
@@ -314,6 +321,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
          alloc(&am_ws, argmax_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
+         ((!head_on_main ? !owned_vproxy : !main.vhead_proxy()) ||
+          (alloc(&vhead_ws, kernels::q6k_vhead_scratch_bytes()) &&
+           cudaMemset(vhead_ws, 0, kernels::q6k_vhead_scratch_bytes()) == cudaSuccess)) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&

@@ -17,6 +17,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -70,11 +71,15 @@ constexpr uint64_t kMxfp4BlockElems = 32;
 constexpr uint64_t kMxfp4BlockBytes = 17;
 constexpr uint64_t kMxfp4Pad = 16;
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32, and a
+/// Q6_K output head carries a 2-bit verify proxy beside it).
+uint64_t tensor_dev_bytes(const Geometry& g, const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
     const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    uint64_t bytes = widen ? t.bytes * 2 : t.bytes;
+    if (name == "output.weight" && t.type == 14 && kernels::q6k_vhead_supported((int) g.n_embd, g.n_vocab, 1))
+        bytes += kernels::q6k_vproxy_bytes((int) g.n_embd, g.n_vocab);
+    return bytes;
 }
 
 /// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
@@ -117,6 +122,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }  // namespace
 
 DsModel::~DsModel() {
+    if (vhead_proxy_) {
+        core::OnDevice here(card_device(head_card()));
+        cudaFree(vhead_proxy_);
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -159,6 +168,16 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
+        if (name == "output.weight" && d.type == 14 &&
+            kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1)) {
+            const size_t pb = kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab);
+            if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess) {
+                total += pb;
+            } else {
+                vhead_proxy_ = nullptr;
+                cudaGetLastError();
+            }
+        }
         dev_.emplace(name, std::move(d));
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
@@ -474,7 +493,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(g, name, t);
         bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -484,7 +503,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += tensor_dev_bytes(name, t);
+            head_side += tensor_dev_bytes(g, name, t);
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -494,7 +513,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
+            split_dsp_card0_ = split_dsp_head_ + (ow ? tensor_dev_bytes(g, "output.weight", *ow) : 0);
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
                 card0_side += split_dsp_card0_;
@@ -812,6 +831,19 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 }
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
+    if (vhead_proxy_) {
+        const DevTensor* head = tensor("output.weight");
+        if (head && head->ptr) {
+            core::OnDevice here(head->device);
+            kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                cudaFree(vhead_proxy_);
+                vhead_proxy_ = nullptr;
+                cudaGetLastError();
+            }
+        }
+    }
+    if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) d->pack_vhead_proxy();
     std::string err;
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;

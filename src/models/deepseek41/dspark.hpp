@@ -77,6 +77,8 @@ public:
 
     /// The next of the `windows` the drafter was made for; -1 when all are taken.
     int open_window();
+    /// Packs the drafter's own 2-bit Q6_K head proxy after the copied output matrix has landed (off-head-card split).
+    void pack_vhead_proxy();
 
     /// Slot (0..n_target_layers) the main model's layer `il` fills in the feature rows, or -1.
     int feature_slot(int il) const;

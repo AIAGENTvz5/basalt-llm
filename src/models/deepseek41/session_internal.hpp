@@ -18,6 +18,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -74,7 +75,7 @@ struct WindowRows {
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
-    void *am_ws = nullptr, *q8 = nullptr;
+    void *am_ws = nullptr, *vhead_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
     // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
@@ -270,6 +271,8 @@ private:
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
+    bool can_use_vhead(int ncols, bool want_logits) const;
+    bool ensure_exact_head(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
@@ -322,6 +325,7 @@ private:
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
+    void run_batch_head(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
@@ -452,7 +456,9 @@ private:
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
-    void* am_ws_ = nullptr;
+    void *am_ws_ = nullptr, *vhead_ws_ = nullptr, *head_q8_ = nullptr;
+    bool head_approx_ = false, batch_head_approx_ = false;
+    int head_rows_n_ = 0;
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;
     void* q8_ = nullptr;

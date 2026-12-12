@@ -52,6 +52,18 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
 }
 
 int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.size(); }
+
+void DsparkDrafter::pack_vhead_proxy() {
+    Impl& d = *p_;
+    if (d.head_on_main || !d.owned_vproxy || !d.head.p) return;
+    core::OnDevice g(d.device);
+    kernels::q6k_vproxy_pack(d.head.p, kN, d.main.geo().n_vocab, d.owned_vproxy, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        d.owned_vproxy = nullptr;   // freed with d.allocs on destruction
+        cudaGetLastError();
+    }
+}
+
 int DsparkDrafter::feature_slot(int il) const {
     for (size_t k = 0; k < p_->target_layers.size(); ++k)
         if (p_->target_layers[k] == il) return (int) k;
