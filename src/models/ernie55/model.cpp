@@ -126,6 +126,16 @@ bool ErnieModel::has_stq_layers() const {
     return false;
 }
 
+bool ErnieModel::all_stq_layers() const {
+    bool any = false;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        any = true;
+        if (!kernels::cpu::exl3_supported(el.gu_type) && !kernels::cpu::stq_pair_supported(el.gu_type)) return false;
+    }
+    return any;
+}
+
 core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo(card), n = tier_n(card);

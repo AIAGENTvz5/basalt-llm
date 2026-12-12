@@ -26,7 +26,7 @@ namespace {
 using basalt::core::OnDevice;
 
 constexpr int kFusedRows = 24;    // experts with at most this many rows run fused exl3_expert_grouped
-constexpr int64_t kChunkCandidates[3] = {2048, 1024, 512};
+constexpr int64_t kChunkCandidates[4] = {2048, 1024, 512, 256};
 constexpr uint64_t kSlackBytes = 64ull << 20;   // headroom for streams, events and driver overhead
 
 struct alignas(32) FusedPlan {
@@ -153,6 +153,12 @@ struct StqPeerPrefill::Impl {
         }
         if (main_device == peer_device) {
             err = "ernie55: stq peer prefill: main and peer device are the same";
+            return false;
+        }
+        int peer_major = 0;
+        if (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) != cudaSuccess ||
+            peer_major < 12) {
+            err = "ernie55: stq peer prefill: peer card requires sm_120+ (ernie55 ops kernels)";
             return false;
         }
         size_t free_b = 0, total_b = 0;

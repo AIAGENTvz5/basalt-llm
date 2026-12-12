@@ -385,6 +385,17 @@ int main(int argc, char** argv) {
         expect(s_give.give_from_ram > 0 && s_give.give_from_ram < ram_heavy.size(),
                "main-heavy split hands RAM experts to peer");
         expect(s_give.pull_from_peer == 0, "main-heavy split pulls no peer experts");
+
+        // Asymmetric weak peer (1/4 compute) receives strictly fewer RAM experts than symmetric peer
+        const StqPeerSplit s_asym =
+            plan_stq_peer_split(link, link, rows, rows * 0.25, 4096, 2048, 24, true, 2000.0, 0.0, peer_light, ram_heavy);
+        expect(s_asym.give_from_ram < s_give.give_from_ram,
+               "asymmetric weak peer takes fewer RAM experts than symmetric peer");
+        // Zero/unmeasured rates must return safe no-op split
+        const StqPeerSplit s_zero =
+            plan_stq_peer_split(0.0, link, rows, rows, 4096, 2048, 24, false, 2000.0, 0.0, peer_light, ram_heavy);
+        expect(s_zero.pull_from_peer == 0 && s_zero.give_from_ram == 0 && !s_zero.peer_f16_ok,
+               "zero rate returns safe empty split");
     }
 
     // Optional real-pack check when invoked with a pack path
