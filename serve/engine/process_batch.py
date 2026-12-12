@@ -331,8 +331,10 @@ class EngineBatch:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
-                        if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
-                            continue                            # gave way: retry after the shorter request
+                        if not cont and self._yielded is not None and self._yielded[0] == slot:
+                            if not cancel.is_set():
+                                continue                        # gave way: retry after the shorter request
+                            self._yielded = None                # gave way, then cancelled: not the next admission's
                         break
                 finally:
                     with self.slot_cv:
