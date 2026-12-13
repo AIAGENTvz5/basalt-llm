@@ -639,6 +639,52 @@ void test_stq_prompt_helpers() {
         cudaFree(dgu);
         cudaFree(dh);
     }
+    // 3. f32_to_f16: bit-exact against __float2half_rn, on the vec4 fast path and the scalar tail
+    for (int64_t total : {(int64_t) 64, (int64_t) 17}) {
+        std::vector<float> hx((size_t) total);
+        for (float& v : hx) v = ud(grng);
+        float* dx = dev(hx);
+        uint16_t* ddst = nullptr;
+        cudaMalloc(&ddst, (size_t) total * sizeof(uint16_t));
+        f32_to_f16(dx, ddst, total, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hgot = host(ddst, (size_t) total);
+        int bad = 0;
+        for (int64_t i = 0; i < total; ++i)
+            if (hgot[(size_t) i] != __half_as_ushort(__float2half_rn(hx[(size_t) i]))) ++bad;
+        std::printf("%-30s bad %d  %s\n", (total % 4) == 0 ? "f32_to_f16 vec4" : "f32_to_f16 scalar", bad,
+                    bad == 0 ? "ok" : "FAIL");
+        failures += (bad != 0);
+        cudaFree(dx);
+        cudaFree(ddst);
+    }
+    // 4. gather_f16_to_f16: bit-exact against the source rows, on the vec8 fast path and the scalar path
+    for (int N : {1536, 1535}) {
+        const int T = 17, R = 29;
+        std::vector<uint16_t> hx((size_t) T * N);
+        for (uint16_t& v : hx) v = __half_as_ushort(__float2half_rn(ud(grng)));
+        std::vector<int32_t> htok((size_t) R);
+        for (int i = 0; i < R; ++i) htok[(size_t) i] = (int32_t) (grng() % (unsigned) T);
+        uint16_t* dx = dev(hx);
+        int32_t* dtok = dev(htok);
+        uint16_t* ddst = nullptr;
+        cudaMalloc(&ddst, (size_t) R * N * sizeof(uint16_t));
+        gather_f16_to_f16(dx, dtok, ddst, R, N, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hgot = host(ddst, (size_t) R * N);
+        int bad = 0;
+        for (int r = 0; r < R; ++r) {
+            const int src = htok[(size_t) r];
+            for (int c = 0; c < N; ++c)
+                if (hgot[(size_t) r * N + c] != hx[(size_t) src * N + c]) ++bad;
+        }
+        std::printf("%-30s bad %d  %s\n", (N % 8) == 0 ? "gather_f16_to_f16 vec8" : "gather_f16_to_f16 scalar", bad,
+                    bad == 0 ? "ok" : "FAIL");
+        failures += (bad != 0);
+        cudaFree(dx);
+        cudaFree(dtok);
+        cudaFree(ddst);
+    }
 }
 
 }  // namespace hy4flash_kernels_parity_detail
