@@ -175,6 +175,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            dims.enable_reduce = (tier_->peer_homes() == 0);
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {
@@ -199,10 +200,16 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     layer_tokens_ = tokens;
 }
 
-void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream) {
+void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
+    ids_x_f16_ready_ = false;
+    if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
+        stq_peer_for(il - tier_lo_) != nullptr) {
+        cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
+        ids_x_f16_ready_ = true;
+    }
     cudaEventRecord(ids_ev_in_, st);
     cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0);
     cudaMemcpyAsync(h_ids_, ids, (size_t) T * (size_t) g_.n_used * 4, cudaMemcpyDeviceToHost, ids_st_);
@@ -450,6 +457,11 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
 void PrefillFfnImpl::set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
     split_share_ = share;
     split_rates_ = rates;
+}
+
+void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
+    split_stq_ = peer;
+    split_stq_rates_ = rates;
 }
 
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {
