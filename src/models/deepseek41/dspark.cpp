@@ -55,7 +55,11 @@ int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.
 
 void DsparkDrafter::pack_vhead_proxy() {
     Impl& d = *p_;
-    if (d.head_on_main || !d.owned_vproxy || !d.head.p) return;
+    if (d.head_on_main || !d.owned_vproxy) return;
+    if (!d.head.p) {
+        d.owned_vproxy = nullptr;   // freed with d.allocs on destruction; never use an unpacked proxy
+        return;
+    }
     core::OnDevice g(d.device);
     kernels::q6k_vproxy_pack(d.head.p, kN, d.main.geo().n_vocab, d.owned_vproxy, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) {

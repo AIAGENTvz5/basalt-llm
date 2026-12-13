@@ -146,31 +146,38 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 }
 
 bool Session::can_use_vhead(int ncols, bool want_logits) const {
-    if (want_logits || !m_.vhead_proxy() || !vhead_ws_) return false;
-    if (!kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols)) return false;
-    if (!draw_kernel_) return true;
-    if (draws_.bias_on()) return false;
-    if (history_len_ > 0 &&
-        (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
-        return false;
-    if (sampling_.greedy || sampling_.temperature <= 0.0f) return true;
-    return kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
+    VheadEligibility e;
+    e.want_logits = want_logits;
+    e.has_proxy = m_.vhead_proxy() != nullptr;
+    e.has_ws = vhead_ws_ != nullptr;
+    e.has_q8 = head_q8_ != nullptr;
+    e.shape_supported = kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols);
+    e.draw_kernel = draw_kernel_;
+    e.bias_on = draws_.bias_on();
+    e.has_penalties = history_len_ > 0 && (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                                           sampling_.penalty_present != 0.0f);
+    e.greedy = sampling_.greedy || sampling_.temperature <= 0.0f;
+    e.narrow_top_k = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
+    return vhead_eligible(e);
 }
 
 bool Session::ensure_exact_head(std::string& err) {
-    if (!head_approx_) return true;
-    const DevTensor* head = m_.tensor("output.weight");
-    if (!head || !head_q8_ || head_rows_n_ <= 0) {
-        err = "deepseek41: cannot recompute exact head logits";
-        return false;
-    }
-    kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, head_rows_n_, stream_);
-    if (cudaPeekAtLastError() != cudaSuccess) {
-        err = std::string("deepseek41: exact head recompute failed: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    head_approx_ = false;
-    return true;
+    return head_vstate_.ensure_exact(
+        [&](int n_rows, std::string& e) {
+            const DevTensor* head = m_.tensor("output.weight");
+            if (!head || !head->ptr || !head_q8_) {
+                e = "deepseek41: cannot recompute exact head logits";
+                return false;
+            }
+            kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
+                                 stream_);
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                e = std::string("deepseek41: exact head recompute failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        },
+        err);
 }
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {

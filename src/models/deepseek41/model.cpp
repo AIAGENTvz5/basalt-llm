@@ -841,6 +841,10 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
                 vhead_proxy_ = nullptr;
                 cudaGetLastError();
             }
+        } else {
+            core::OnDevice here(card_device(head_card()));
+            cudaFree(vhead_proxy_);
+            vhead_proxy_ = nullptr;
         }
     }
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) d->pack_vhead_proxy();
