@@ -599,7 +599,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
-                            print(f"[server] error: engine reported {e}", flush=True)
+                            self._say_refused(e)
                             raise
                         except GeneratorExit:               # the client went away
                             leaving = True                  # an unacknowledged STOP below must not replace this
@@ -677,8 +677,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
+                                    # the names are the reply's text: --private keeps them out of the log
                                     print(f"[server] the reply ended in tool-call markup that is no call ({kind}"
-                                          + (f": {', '.join(names[:3])}" if names else "")
+                                          + (f": {', '.join(names[:3])}" if names and not self.private else "")
                                           + f"; {len(dropped)} characters held back): writing the reply's end again"
                                           " once", flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps its room
