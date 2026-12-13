@@ -149,7 +149,7 @@ bool Session::can_use_vhead(int ncols, bool want_logits) const {
     VheadEligibility e;
     e.want_logits = want_logits;
     e.has_proxy = m_.vhead_proxy() != nullptr;
-    e.has_ws = vhead_ws_ != nullptr;
+    e.has_ws = m_.vhead_ws() != nullptr;
     e.has_q8 = head_q8_ != nullptr;
     e.shape_supported = kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols);
     e.draw_kernel = draw_kernel_;

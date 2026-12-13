@@ -87,7 +87,7 @@ struct DsparkDrafter::Impl {
     Stage stage[kStages];
     W fc, head;
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
-    void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (owned in allocs)
+    void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
     float* freq = nullptr;

@@ -76,7 +76,7 @@ struct WindowRows {
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
-    void *am_ws = nullptr, *vhead_ws = nullptr, *q8 = nullptr;
+    void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
     // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
@@ -114,6 +114,7 @@ public:
     ~Session() override;
     void free_card(int c);
     bool init(std::string& err);
+    void attach_vhead();
     bool init_card(int card, std::string& err);
     bool init_drafter(std::string& err);
 
@@ -457,7 +458,7 @@ private:
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
-    void *am_ws_ = nullptr, *vhead_ws_ = nullptr, *head_q8_ = nullptr;
+    void *am_ws_ = nullptr, *head_q8_ = nullptr;
     VheadLazyState head_vstate_{};
     bool batch_head_approx_ = false;
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned

@@ -25,6 +25,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
+#include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -71,15 +72,11 @@ constexpr uint64_t kMxfp4BlockElems = 32;
 constexpr uint64_t kMxfp4BlockBytes = 17;
 constexpr uint64_t kMxfp4Pad = 16;
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32, and a
-/// Q6_K output head carries a 2-bit verify proxy beside it).
-uint64_t tensor_dev_bytes(const Geometry& g, const std::string& name, const TensorRef& t) {
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
     const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    uint64_t bytes = widen ? t.bytes * 2 : t.bytes;
-    if (name == "output.weight" && t.type == 14 && kernels::q6k_vhead_supported((int) g.n_embd, g.n_vocab, 1))
-        bytes += kernels::q6k_vproxy_bytes((int) g.n_embd, g.n_vocab);
-    return bytes;
+    return widen ? t.bytes * 2 : t.bytes;
 }
 
 /// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
@@ -122,9 +119,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }  // namespace
 
 DsModel::~DsModel() {
-    if (vhead_proxy_) {
+    if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
-        cudaFree(vhead_proxy_);
+        if (vhead_proxy_) cudaFree(vhead_proxy_);
+        if (vhead_ws_) cudaFree(vhead_ws_);
     }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
@@ -168,16 +166,6 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
-        if (name == "output.weight" && d.type == 14 &&
-            kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1)) {
-            const size_t pb = kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab);
-            if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess) {
-                total += pb;
-            } else {
-                vhead_proxy_ = nullptr;
-                cudaGetLastError();
-            }
-        }
         dev_.emplace(name, std::move(d));
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
@@ -493,7 +481,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(g, name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -503,7 +491,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += tensor_dev_bytes(g, name, t);
+            head_side += tensor_dev_bytes(name, t);
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -513,7 +501,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? tensor_dev_bytes(g, "output.weight", *ow) : 0);
+            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
                 card0_side += split_dsp_card0_;
@@ -830,29 +818,77 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     return r;
 }
 
-model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
-    if (vhead_proxy_) {
-        const DevTensor* head = tensor("output.weight");
-        if (head && head->ptr) {
-            core::OnDevice here(head->device);
-            kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                cudaFree(vhead_proxy_);
-                vhead_proxy_ = nullptr;
-                cudaGetLastError();
-            }
-        } else {
-            core::OnDevice here(card_device(head_card()));
-            cudaFree(vhead_proxy_);
-            vhead_proxy_ = nullptr;
-        }
-    }
-    if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) d->pack_vhead_proxy();
+model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+    }
+    // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly AFTER expert-tier attachment so zero
+    // expert slots are ever displaced and tight/partial-resident cards pay 0 bytes.
+    const DevTensor* head = tensor("output.weight");
+    const bool q6k_head = head && head->ptr && head->type == 14 &&
+                          kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1);
+    const size_t pb = q6k_head ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
+    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes() : 0;
+    const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
+    const uint64_t mod_room = prompt_dims().stq_dq_bytes > 0 ? (4ull << 27) : (7ull << 27);
+    const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
+        if (!q6k_head || card < 0 || card >= cards()) return false;
+        core::OnDevice here(card_device(card));
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (!core::device_memory(-1, free_b, total_b, why)) return false;
+        const core::ExpertTier* t = shared_tier_[(size_t) card].tier.get();
+        const int64_t total_exp = (int64_t) tier_n_[(size_t) card] * (int64_t) pack_.geo.n_expert;
+        VheadProxyBudget b;
+        b.has_q6k_head = true;
+        b.explicit_tier_cap = explicit_cap;
+        b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp);
+        b.free_bytes = free_b;
+        b.free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
+        // Preserve full-context KV growth room and kernel-module room beside free_floor.
+        b.headroom_bytes = context_bytes(card) + mod_room;
+        b.proxy_bytes = need_bytes;
+        return vhead_proxy_fits(b);
+    };
+    if (q6k_head) {
+        const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
+        const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
+        if (can_fit_vhead(head_card(), need)) {
+            core::OnDevice here(head->device);
+            if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
+                cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
+                kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    basalt::log::info("basalt deepseek41", "q6k_vhead proxy: %.0f MiB on GPU %d",
+                                      (double) pb / (1024.0 * 1024.0), head->device);
+                    for (auto& s : sessions)
+                        if (s) attach_session_vhead(*s);
+                } else {
+                    cudaFree(vhead_ws_);
+                    cudaFree(vhead_proxy_);
+                    vhead_ws_ = nullptr;
+                    vhead_proxy_ = nullptr;
+                    cudaGetLastError();
+                }
+            } else {
+                if (vhead_ws_) {
+                    cudaFree(vhead_ws_);
+                    vhead_ws_ = nullptr;
+                }
+                if (vhead_proxy_) {
+                    cudaFree(vhead_proxy_);
+                    vhead_proxy_ = nullptr;
+                }
+                cudaGetLastError();
+            }
+        }
+    }
+    if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
+        const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
+        d->attach_vhead_proxy(allow_owned);
     }
     return {};
 }

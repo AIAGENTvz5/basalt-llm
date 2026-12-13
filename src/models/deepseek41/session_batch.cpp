@@ -368,11 +368,11 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
     }
     const bool use_vhead =
         v.n <= kMaxRows &&
-        vhead_batch_eligible(m_.vhead_proxy() != nullptr, vhead_ws_ != nullptr, q8_ != nullptr,
+        vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
                              kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
     if (use_vhead) {
         kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
-        kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, vhead_ws_, st);
+        kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
         batch_head_approx_ = true;
     } else {
         dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);

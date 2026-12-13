@@ -58,7 +58,8 @@ struct MockHeadSession {
         e.has_proxy = proxy_on;
         saved_x = x;
         if (vhead_eligible(e)) {
-            // Two-stage verify head: exact scores on top_cand rows, -1e9 sentinel on pruned non-candidates.
+            // Two-stage verify head mock: exact scores on top_cand rows, -1e9 sentinel on pruned non-candidates
+            // (real q6k_vhead leaves approximate 2-bit proxy scores on non-candidates; -1e9 exercises lazy recompute).
             std::vector<float> exact;
             compute_exact_rows(x, T, exact);
             logits.assign((size_t) T * (size_t) n_vocab, -1e9f);
@@ -233,6 +234,63 @@ int main() {
         bad.record(true, 0);
         err.clear();
         CHECK(!bad.ensure_exact([](int, std::string&) { return true; }, err) && !err.empty());
+    }
+
+    // 4. Post-tier zero-slot-loss VRAM gating (vhead_proxy_fits)
+    {
+        constexpr uint64_t kMiB = 1ull << 20;
+        VheadProxyBudget b;
+        b.has_q6k_head = true;
+        b.all_experts_on_gpu = true;
+        b.free_bytes = 670 * kMiB;
+        b.free_floor = 0;
+        b.headroom_bytes = 256 * kMiB;
+        b.proxy_bytes = 198 * kMiB;
+        CHECK(vhead_proxy_fits(b));
+
+        // Non-Q6_K head or zero proxy bytes -> off
+        {
+            VheadProxyBudget t = b;
+            t.has_q6k_head = false;
+            CHECK(!vhead_proxy_fits(t));
+            t = b;
+            t.proxy_bytes = 0;
+            CHECK(!vhead_proxy_fits(t));
+        }
+        // Tight / partial-resident auto-sized card -> off even with spare bytes below one expert slot/layer
+        {
+            VheadProxyBudget t = b;
+            t.all_experts_on_gpu = false;
+            t.explicit_tier_cap = false;
+            t.free_bytes = 2048 * kMiB;
+            CHECK(!vhead_proxy_fits(t));
+        }
+        // Full-resident card with insufficient headroom above free_floor -> off
+        {
+            VheadProxyBudget t = b;
+            t.free_bytes = 450 * kMiB;   // < 256 + 198 = 454 MiB
+            CHECK(!vhead_proxy_fits(t));
+            t.free_bytes = 454 * kMiB;   // exact boundary -> fits
+            CHECK(vhead_proxy_fits(t));
+        }
+        // Underflow protection when free_bytes < free_floor
+        {
+            VheadProxyBudget t = b;
+            t.free_floor = 1024 * kMiB;
+            t.free_bytes = 900 * kMiB;
+            CHECK(!vhead_proxy_fits(t));
+        }
+        // Explicit tier cap (--expert-cache / --diag-tier-vram) enables only when full headroom + proxy fit
+        {
+            VheadProxyBudget t = b;
+            t.all_experts_on_gpu = false;
+            t.explicit_tier_cap = true;
+            t.headroom_bytes = 512 * kMiB;
+            t.free_bytes = 700 * kMiB;
+            CHECK(!vhead_proxy_fits(t));
+            t.free_bytes = 710 * kMiB;   // 512 + 198
+            CHECK(vhead_proxy_fits(t));
+        }
     }
 
     if (g_fail) return 1;

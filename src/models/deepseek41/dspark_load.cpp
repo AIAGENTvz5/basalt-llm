@@ -34,6 +34,8 @@ DsparkDrafter::Impl::~Impl() {
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
     for (void* p : allocs) cudaFree(p);
+    if (owned_vproxy) cudaFree(owned_vproxy);
+    if (vhead_ws) cudaFree(vhead_ws);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
     if (ev_staged) cudaEventDestroy(ev_staged);
@@ -272,12 +274,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         it.device = dev;
         it.count = 0;
         reads->add(it);
-        if (head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
-            if (!alloc(&owned_vproxy, kernels::q6k_vproxy_bytes(kN, (int64_t) V))) {
-                owned_vproxy = nullptr;
-                cudaGetLastError();
-            }
-        }
     }
     mask_emb.resize(kN);
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
@@ -321,9 +317,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
          alloc(&am_ws, argmax_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
-         ((!head_on_main ? !owned_vproxy : !main.vhead_proxy()) ||
-          (alloc(&vhead_ws, kernels::q6k_vhead_scratch_bytes()) &&
-           cudaMemset(vhead_ws, 0, kernels::q6k_vhead_scratch_bytes()) == cudaSuccess)) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
