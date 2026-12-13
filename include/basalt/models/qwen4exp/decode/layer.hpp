@@ -303,6 +303,10 @@ void qsa_set_kv_int8(bool enabled);
 /// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
 /// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
+/// While set, a whole (not streamed, not elastic) state's K/V pool arrays are the caller's: qsa_state_bytes leaves them out
+/// and qsa_state_init leaves their pointers null for the caller to set.
+void qsa_set_kv_external(bool external);
+bool qsa_kv_external();
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
 /// that holds no conversation costs no VRAM).
 void qsa_set_kv_lazy(bool lazy);
@@ -329,6 +333,8 @@ int64_t qsa_kv_elastic();
 /// Frees a state's elastic KV (no-op without one).
 void qsa_state_release(QsaState& st);
 bool qsa_kv_int8();
+/// Whether the K/V cache is 4-bit after a Hadamard rotation (--kv nvfp4).
+bool qsa_kv_q4();
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
