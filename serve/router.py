@@ -29,10 +29,12 @@ import time
 from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, QueueFull,
                                  QueueTimeout, ServerStarting)
 from serve.live import LiveRequests
+from serve.model_feed import ModelFeed
 from serve.parking import ModelCache
+from serve.router_models import RouterModels
 from serve.service import Outcome, available_ram_mib
 from serve.service_core import REQUESTS_SHOWN
-from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
+from serve.startup import FAILED, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
@@ -84,7 +86,7 @@ def load_failure(name: str, e: Exception) -> Exception:
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)
 
 
-class Router:
+class Router(RouterModels):
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
                  max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
@@ -124,6 +126,8 @@ class Router:
         self.stopping = False
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
+        self.pending: set[int] = set()                  # id(service) of each background load not yet finished
+        self.feed: ModelFeed | None = None              # GET /models/sse, made with its first subscriber
 
     def replicas_for(self, svc):
         return self.pools.get(svc, (svc,))
@@ -249,33 +253,6 @@ class Router:
         with self.cv:
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
-
-    def models(self) -> list[dict]:
-        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
-        not registered yet (or refused) come from the config alone."""
-        if self.registry is not None:
-            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
-                    for slot in list(self.registry.slots)]
-        return [self._row(svc) for svc in self.services]
-
-    def _row(self, svc) -> dict:
-        model = svc.model_entry()
-        if svc in self.pools and any(r.loading for r in self.pools[svc]):
-            model["status"] = {"value": "loading"}
-        elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):
-            model["status"] = {"value": "loaded"}
-        why = self.errors.get(id(svc))
-        if why and model["status"]["value"] == "unloaded":
-            model["status"] = {"value": "failed", "error": why}
-        if self.cache is not None:
-            with self.park_lock:
-                held = [self.cache.held_mib(r) for r in self.replicas_for(svc) if r in self.cache]
-                model["parked_mib"] = sum(held) if held else None
-        if self.max_loaded > 1:                         # each loaded model's own load: its requests granted and waiting
-            with self.cv:
-                model["running"] = self.busy[svc]
-                model["queued"] = sum(t.holds for t in self.queue if t.svc is svc)
-        return model
 
     def starting_frame(self) -> dict:
         """What the page shows before any model is registered: the configured models and how far their checks are."""
@@ -448,6 +425,32 @@ class Router:
             self._start_worker()
             self.cv.notify_all()
 
+    def load_soon(self, svc) -> None:
+        """POST /models/load: load `svc` in the background the way a request would, taking a turn and then loading, so
+        a swap waits for the running requests and no other swap ends the model mid-load. A model current but unloaded
+        loads in place; a loaded one is left as it is. A second call while the first is pending does nothing."""
+        with self.cv:
+            if self.stopping or id(svc) in self.pending:
+                return
+            self.pending.add(id(svc))
+        threading.Thread(target=self._load_soon, args=(svc,), daemon=True, name="load").start()
+
+    def _load_soon(self, svc) -> None:
+        turn = self.join(svc)
+        try:
+            self.wait(turn, None)
+            self.load(svc)
+        except Exception as e:  # noqa: BLE001 - the failure is kept for the model's row; the server stays up
+            # a failed swap recorded its own error; this is a load in place, the model being current
+            if turn.state == GRANTED and not self.stopping:
+                print(f"[server] error: {svc.model} did not load: {e}", flush=True)
+                with self.cv:
+                    self.errors[id(svc)] = str(e)
+        finally:
+            self.leave(turn)
+            with self.cv:
+                self.pending.discard(id(svc))
+
     def wait(self, turn: Turn, timeout: float | None) -> bool:
         """Whether `turn` is granted after up to `timeout` seconds; raises the load's error when it failed."""
         with self.cv:
@@ -500,6 +503,9 @@ class Router:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
             self.cv.notify_all()
+            feed = self.feed
+        if feed is not None:
+            feed.close()
         for svc in self.engines:
             svc.stop()
         with self.cv:

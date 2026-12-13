@@ -22,6 +22,10 @@ def page_routes(router, shared):
 
         def _props(self):
             name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+            # several models and no ?model=: llama-server's router answer, which llama.cpp's web UI reads to pick models
+            # by name. The fields still describe the shown model, but the sampling defaults are not sent (a client
+            # would apply them to every model) and the engine need not be running.
+            router_mode = router.multi and name is None
             svc = router.shown() if name is None else router.service_for(name)
             if svc is None:
                 self._json(404, {"error": {"message": "model not found"}})
@@ -32,7 +36,7 @@ def page_routes(router, shared):
             except (GpuBusy, EngineStuck, EngineDied) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
-            if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+            if not router_mode and not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
@@ -40,12 +44,18 @@ def page_routes(router, shared):
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = -1
+            if router_mode:
+                params = {}
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": sum(r.slot_stats()["total"] for r in router.replicas_for(svc)),
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
+                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps),
+                     # llama-server's --ui-agent: Llama Chat's tools and MCP run in the browser, none on the server
+                     "ui_agent": True}
+            if router_mode:
+                props.update(role="router", max_instances=router.max_loaded)   # the most models loaded at once
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -106,6 +116,18 @@ def page_routes(router, shared):
                     self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                     return False
             return True
+
+        def _control_origin(self) -> bool:
+            """/models/load and /models/unload: _own_page's rules, and an origin given with --cors-origin passes too,
+            where llama.cpp's web UI is served from its own site. "*" passes every origin, as it does for /v1: a chat
+            request already swaps models, so a load or unload adds little."""
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if origin and (origin in shared.cors_origins or "*" in shared.cors_origins):
+                if not self._is_json_content_type():
+                    self._json(415, {"error": {"message": "send application/json"}})
+                    return False
+                return True
+            return self._own_page("the model can be loaded or unloaded")
 
         def _logs(self):
             """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""
