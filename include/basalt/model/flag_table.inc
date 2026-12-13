@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 2b1e2ea46559862dbf1b2e1535389d16135ef7026b598a58807b5b35da451449
+// table sha256 0e5b231e222d1f9f71a4afeb9a99f0001b3b5e6e7e308e080761352252b9d741
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -83,7 +83,13 @@ BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "bas
 BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(loop_adapter, "--loop-adapter", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_adaptive, "--loop-adaptive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_cache_1x, "--loop-cache-1x", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_cal_dump, "--loop-cal-dump", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(loop_passes, "--loop-passes", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_stats, "--loop-stats", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_tau_p1, "--loop-tau-p1", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_tau_p2, "--loop-tau-p2", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x1ff, 0, "", "", "basalt")

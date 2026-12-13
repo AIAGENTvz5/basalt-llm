@@ -8,6 +8,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "window_rows.hpp"
 
@@ -20,12 +21,24 @@
 namespace basalt::models::qwen4exp::generate {
 
 int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
-                        bool one_card) {
+                        bool one_card, const basalt::core::SessionState* ss) {
     const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
     const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
-    const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
-    int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
-                     (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+    int64_t b = 0;
+    if (ss == nullptr) {
+        // Before the sessions exist (the layer split's size check): the verifier's arena as arena_bytes will count it,
+        // estimated here without a SessionState.
+        b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nG * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
+                 (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+        if (c.adaptive) b += T * (2 * g.hc_dim() + 2) * (int64_t) sizeof(float);
+        if (c.cache_1x) {
+            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+            int64_t core_gdn = 0;
+            for (int64_t l = c.core_lb; l < c.core_le; ++l) core_gdn += ((l % I) == (I - 1)) ? 0 : 1;
+            b += 2 * core_gdn * ((int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                 (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * (int64_t) sizeof(float);
+        }
+    }
     if (o.prompt_cache > 0 && one_card)
         b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) + g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
              (int64_t) sizeof(float);
@@ -165,7 +178,7 @@ int cache_size(Context& context) {
             if (prefill_mib > 0)
                 late_b += 2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float);
             if (o.serve)
-                late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
+                late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu, &ss);
         }
 
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;

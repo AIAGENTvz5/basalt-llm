@@ -177,7 +177,7 @@ int cache_size(Context& context);
 /// The looped adapter's buffers made after a card's expert cache is sized, out of its reserve: the verifier's loop scratch
 /// and, with the prompt cache on one card, the prompt cache's extra GDN rows.
 int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
-                        bool one_card);
+                        bool one_card, const basalt::core::SessionState* ss = nullptr);
 int cache_fill(Context& context);
 int64_t elastic_kv_floor(Context& context);
 void chain_b_off(Context& context, int dev);
