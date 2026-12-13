@@ -1,6 +1,7 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/model/control_vectors.hpp"
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -401,6 +402,15 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                                             std::to_string((unsigned long long) (free_b >> 20)) +
                                             " MiB are free; lower --max-context or --max-running");
         return false;
+    }
+    // The control vector (the speed projection): its tables on the main card, before any graph is captured and
+    // before a second card is asked to hold them too.  Every layer this card runs applies it after its FFN.
+    if (req.cvec.given()) {
+        std::string ce;
+        if (!model::load_control_vectors(req.cvec, g.n_layers, g.n_embd, 1, "qwen35", o.cvec_summary, ce)) {
+            err = "qwen35: control vector: " + ce;
+            return false;
+        }
     }
     model_ = dense::make_model(g, w, o, err);
     if (!model_) return false;
