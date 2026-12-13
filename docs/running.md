@@ -361,6 +361,10 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
+- On Windows, page-locking a host range is charged against each adapter's host-side budget, so the automatic
+  page-locked copy is also capped at 45% of the machine's total RAM. That copy keeps no lend region: the prompt path
+  reads those experts from the file instead. An explicit `--resident-budget-gib` keeps its lend region, and other
+  platforms keep the free-RAM plan.
 
 ## Vision: `--vision`
 
