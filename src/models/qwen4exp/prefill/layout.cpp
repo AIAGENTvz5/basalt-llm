@@ -451,11 +451,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         // be m.loop_rows, not T: native_q8_1_bytes validates its column count against 320 and throws
         // above it, and the staging pool's T is routinely larger than that.
         if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) m.loop_rows), ok);
-        if (lc.adaptive) {
-            m.gate_r0 = o.take<float>(T * D, ok);
-            m.gate_r1 = o.take<float>(T * D, ok);
-            m.gate_syn = o.take<float>(2 * T, ok);
-        }
         if (lc.cache_1x) {
             const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
             m.state_img_gdn = im.gdn;
@@ -647,7 +642,6 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         f(T * D); f(T * D);
         f(basalt::kernels::loop_scratch_floats((int64_t) std::min<size_t>(T, kLoopRows), HC, N, rank).total());
         f(T * (size_t) rank);
-        if (lc.adaptive) { f(T * D); f(T * D); f(2 * T); }
         if (lc.cache_1x) {
             const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
             o.take<uint8_t>((size_t) (2 * (im.gdn + im.qsa)), ok);
