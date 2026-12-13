@@ -857,7 +857,10 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
             void* tmp = nullptr;
             if (cudaMalloc(&tmp, (size_t) max_b) != cudaSuccess) {
                 cudaGetLastError();
-                return {model::Status::Error, "deepseek41: out of device memory converting Q8_0 projections to planes"};
+                basalt::log::warn("basalt deepseek41",
+                                  "card %d: skipping Q8_0 planes conversion (%.1f MiB scratch unavailable); using raw Q8_0",
+                                  dev_id, (double) max_b / (1024.0 * 1024.0));
+                continue;
             }
             auto pack_pair = [&](const std::string& na, const std::string& nb, int64_t n_in, int64_t n_a,
                                  int64_t n_b) -> model::Result {
