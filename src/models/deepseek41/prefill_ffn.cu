@@ -31,15 +31,48 @@ __global__ void k_swiglu_split(const float* gu, float* h, int64_t n, int n_ff, f
     else h[i] = g / (1.f + __expf(-g)) * u;
 }
 
-__global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float* w, int n_rows, int n, float* out) {
+__global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float* w, int n_rows, int n,
+                              const float* peer_acc, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const size_t t = blockIdx.y;
     const int32_t* mt = map + t * n_rows;
     const float* wt = w + t * n_rows;
-    float s = 0.f;
-    for (int k = 0; k < n_rows; ++k) s += wt[k] * rows[(size_t) mt[k] * n + i];
-    out[t * n + i] = s;
+    float s = peer_acc ? peer_acc[t * (size_t) n + (size_t) i] : 0.f;
+    for (int k = 0; k < n_rows; ++k) {
+        const int32_t m = mt[k];
+        if (m >= 0) s += wt[k] * rows[(size_t) m * (size_t) n + (size_t) i];
+    }
+    out[t * (size_t) n + (size_t) i] = s;
+}
+
+__global__ void k_scatter_weighted_add_vec4(const float4* __restrict__ src, const int32_t* __restrict__ tok,
+                                            const int32_t* __restrict__ pair, const float* __restrict__ w,
+                                            int64_t rows, int n4, float4* __restrict__ acc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    const int64_t r = blockIdx.y;
+    if (r >= rows) return;
+    const float wt = w[pair[r]];
+    const size_t dst_idx = (size_t) tok[r] * (size_t) n4 + (size_t) c;
+    const float4 s = src[(size_t) r * (size_t) n4 + (size_t) c];
+    float4 a = acc[dst_idx];
+    a.x = fmaf(wt, s.x, a.x);
+    a.y = fmaf(wt, s.y, a.y);
+    a.z = fmaf(wt, s.z, a.z);
+    a.w = fmaf(wt, s.w, a.w);
+    acc[dst_idx] = a;
+}
+
+__global__ void k_scatter_weighted_add_scalar(const float* __restrict__ src, const int32_t* __restrict__ tok,
+                                              const int32_t* __restrict__ pair, const float* __restrict__ w,
+                                              int64_t total, int n, float* __restrict__ acc) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    acc[(size_t) tok[r] * (size_t) n + (size_t) c] =
+        fmaf(w[pair[r]], src[i], acc[(size_t) tok[r] * (size_t) n + (size_t) c]);
 }
 
 __global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
@@ -103,9 +136,23 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
 }  // namespace
 
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
-                         void* stream) {
+                         void* stream, const float* peer_acc) {
     if (n_tokens <= 0) return;
-    k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, map, w, n_rows, n, out);
+    k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, map, w, n_rows, n, peer_acc, out);
+}
+
+void scatter_weighted_add(const float* src, const int32_t* tok, const int32_t* pair, const float* w, int64_t rows, int n,
+                          float* acc, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if (rows <= 65535 && (n & 3) == 0 && (((uintptr_t) src & 15) == 0) && (((uintptr_t) acc & 15) == 0)) {
+        const int n4 = n >> 2;
+        k_scatter_weighted_add_vec4<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), 256, 0,
+                                      (cudaStream_t) stream>>>((const float4*) src, tok, pair, w, rows, n4, (float4*) acc);
+    } else {
+        const int64_t total = rows * (int64_t) n;
+        k_scatter_weighted_add_scalar<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            src, tok, pair, w, total, n, acc);
+    }
 }
 
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
