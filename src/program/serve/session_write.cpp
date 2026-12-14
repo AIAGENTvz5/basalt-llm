@@ -246,9 +246,14 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // what the disk tier needs held in RAM is only until the writer has it, so it asks the RAM guard's floor, not the
     // RAM tier's
     const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+    // What decides here is whether the RAM tier could hold this image at all, not whether it is empty: an image
+    // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
+    // the writer's queue until it is written.
+    const bool tier_refuses = conversations->room_for(estimate, held, warm_credit) !=
+                              basalt::core::ConversationCache::Room::None;
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && session().streams_cells() && !capture_admit(estimate, floor)) {
+    if (disk_wants && session().streams_cells() && park_streams(tier_refuses, capture_admit(estimate, floor))) {
         const auto t0 = Clock::now();
         std::string se;
         bool failed = false;
@@ -275,7 +280,18 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         warm_credit = 0;
         disk_estimate = estimate;
     }
-    if (to_disk && !disk.fits(disk_estimate, disk_queue_cap())) return true;   // no copy off the card that the writer drops
+    // no copy off the card that the writer drops: the check it fails is named, with the backlog behind it, because a
+    // park that reaches neither tier is gone and the one line that says so is worth its bytes
+    if (to_disk && !disk.fits(disk_estimate, disk_queue_cap())) {
+        basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
+                          "not written to disk: %s; %llu MiB wait for the writer, whose queue holds %lld MiB, and "
+                          "%.1f GiB are free in %s", live.size(), (unsigned long long) (disk_estimate >> 20),
+                          basalt::core::ConversationStore::room_text(disk.put_room(disk_estimate, disk_queue_cap())),
+                          (unsigned long long) (disk.queued_bytes() >> 20),
+                          (long long) o.conversation_cache_disk_queue_mib,
+                          (double) disk.volume_free() / 1073741824.0, o.conversation_cache_dir.c_str());
+        return true;
+    }
     if (to_disk && !disk.takes(disk_estimate, disk_queue_cap())) {
         basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
                           "not written to disk: %llu MiB still wait for the writer, whose queue holds %lld MiB "
