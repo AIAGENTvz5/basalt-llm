@@ -322,6 +322,9 @@ class ServiceCore:
         self.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}   # their sums
         from serve.prometheus import PromStats
         self.prom = PromStats()                          # latency histograms & finish/draft totals for /metrics
+        # image totals since start, for /v1/status and /metrics: a request's images are counted whether or not --debug
+        self.media_stats = {"images": 0, "image_hits": 0, "image_tokens": 0, "image_refusals": 0, "last_ms": None,
+                            "videos": 0, "video_tokens": 0}
         self.totals_path = None                          # persistent counters file (None: this start only)
         self.cost_input_per_million = 0.0                # what a million input tokens costs (US dollars)
         self.cost_output_per_million = 0.0               # what a million output tokens costs
