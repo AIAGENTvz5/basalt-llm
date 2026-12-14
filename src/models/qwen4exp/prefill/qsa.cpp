@@ -46,24 +46,27 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     };
     if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
-        // filled and stay FP32 (their rows are small)
+        // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
+        // are small)
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
                                                                   {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+            !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
-        if (idx_i8) {
+        if (idx_i8 && !g.native_dense) {
             if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
                             {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
                              {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
                 return false;
         } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
                                {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
-                   !indexer_bf16()) {
+                   !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                            : indexer_bf16())) {
             return false;
         }
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
@@ -251,7 +254,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
+    // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather)
     // INT8 / FP16 KV without the rotation, and NVFP4 (fused, where q arrives unrotated): the gate runs in the
