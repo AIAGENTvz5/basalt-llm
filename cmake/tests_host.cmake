@@ -47,6 +47,17 @@ foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file
   set_tests_properties(platform_${_t} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# A mismatch between cl's /showIncludes output and Ninja's prefix silently drops header dependencies.
+# Check the actual dependency log for a header included directly by the compiler test.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "^Ninja")
+  basalt_cpu_test(NAME ninja_header_deps
+                  COMMAND "${CMAKE_MAKE_PROGRAM}" -t deps
+                          "$<PATH:RELATIVE_PATH,$<TARGET_OBJECTS:platform_compiler_test>,${CMAKE_BINARY_DIR}>")
+  set_tests_properties(ninja_header_deps PROPERTIES
+    FAIL_REGULAR_EXPRESSION "[(]STALE[)]"
+    PASS_REGULAR_EXPRESSION [[basalt[/\\]platform[/\\]compiler[.]hpp]])
+endif()
+
 if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME platform_exec_interrupt_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/exec_interrupt_test.py
@@ -185,6 +196,11 @@ target_include_directories(gpu_check_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(gpu_check_test PRIVATE warnings)
 basalt_cpu_test(NAME gpu_check_test COMMAND gpu_check_test)
 set_tests_properties(gpu_check_test PROPERTIES TIMEOUT 60)
+# --gpu-plan's memory section: the largest-context search, the verdict and the JSON (CPU only)
+add_executable(memory_plan_test tests/model/memory_plan_test.cpp)
+target_link_libraries(memory_plan_test PRIVATE model warnings)
+basalt_cpu_test(NAME memory_plan_test COMMAND memory_plan_test)
+set_tests_properties(memory_plan_test PROPERTIES TIMEOUT 60)
 add_executable(chunk_plan_test tests/prefill/chunk_plan_test.cpp)
 target_include_directories(chunk_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(chunk_plan_test PRIVATE warnings)
@@ -227,6 +243,12 @@ target_link_libraries(console_stats_test PRIVATE warnings)
 basalt_embed_manifest(console_stats_test)
 basalt_cpu_test(NAME console_stats_test COMMAND console_stats_test)
 set_tests_properties(console_stats_test PROPERTIES TIMEOUT 60)
+# each card's KV figure on the INFO cards= line: the sessions' pages and a floor's unmapped ones, once (CPU only)
+add_executable(card_kv_test tests/program/card_kv_test.cpp)
+target_include_directories(card_kv_test PRIVATE src/program/serve include)
+target_link_libraries(card_kv_test PRIVATE warnings)
+basalt_cpu_test(NAME card_kv_test COMMAND card_kv_test)
+set_tests_properties(card_kv_test PROPERTIES TIMEOUT 60)
 # the decode-gap warning: cause picker, counters, limiter and XGAP line (CPU only)
 add_executable(decode_gaps_test tests/program/decode_gaps_test.cpp)
 target_include_directories(decode_gaps_test PRIVATE src/program/serve include)
@@ -247,6 +269,13 @@ target_include_directories(protocol_lines_test PRIVATE include)
 target_link_libraries(protocol_lines_test PRIVATE warnings)
 basalt_embed_manifest(protocol_lines_test)
 basalt_cpu_test(NAME protocol_lines_test COMMAND protocol_lines_test)
+# Runtime::slot_meets and SlotMeet::turn (CPU only)
+add_executable(slot_meets_test tests/program/slot_meets_test.cpp)
+target_include_directories(slot_meets_test PRIVATE src/program/serve include)
+target_link_libraries(slot_meets_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(slot_meets_test)
+basalt_cpu_test(NAME slot_meets_test COMMAND slot_meets_test)
+set_tests_properties(slot_meets_test PROPERTIES TIMEOUT 60)
 set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
 add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
 target_link_libraries(auto_plan_test PRIVATE engine_session warnings)

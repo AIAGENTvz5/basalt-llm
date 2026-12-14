@@ -22,12 +22,13 @@ Protocol (one line each):
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
+    A held prompt or an id continuation also carries `clip=1` when its cap can follow a longer spelling in the cache.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
-    <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
+    <handle> <match>:<held>[:turn] ...`, one entry per slot: the tokens of the prompt the slot's idle conversation continues
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
-    and the tokens it holds.
+    and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
@@ -73,7 +74,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY
+from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 from serve.engine.process_lines import (AUTO_FLAGS, conversation_facts, engine_line, frame_pipes, info_facts,
@@ -368,10 +369,14 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+        self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
-        if asked and self.batch != asked:
+        # A solo engine has no batch_slots word but can still serve one request.
+        if asked:
+            self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
+        if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
@@ -401,6 +406,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
             self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
+            self.cache_lock = threading.Lock()          # one CACHE CLEAR at a time, across a restart
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
@@ -438,7 +444,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _pump(self):
         proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
-        slot_q, prompt_q, trace_q = self.slot_q, self.prompt_q, self.trace_q
+        slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
         line = None
         try:
             for line in proc.stdout:
@@ -468,6 +474,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     if self.proc is proc:
                         trace_q.put(line)
+                    continue
+                if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
+                    if self.proc is proc:
+                        cache_q.put(line)
                     continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     if self.proc is proc:
@@ -505,6 +515,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            cache_q.put(None)
             for q in slot_q:
                 q.put(None)
 
@@ -641,7 +652,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
-        info = dict(self.info)
+        # A solo start omits batch_slots and a full grant omits the reason for a reduction.
+        info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
         with self.slot_cv:
             self.starting = True                 # prepare() answers 503 meanwhile
         self.loading, self.load_status = True, {}
@@ -709,7 +721,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
         penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
-        keys = ""
+        keys = " clip=1" if sampling.get(CLIP_KEY) else ""
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"

@@ -155,6 +155,7 @@ class ServiceCore:
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
+    kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
@@ -162,7 +163,7 @@ class ServiceCore:
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as
-        `context_length` beside `meta.n_ctx`, and the effort tiers the dialect takes as `reasoning`."""
+        `context_length` beside `meta.n_ctx`, the effort tiers the dialect takes as `reasoning`, and the engine's `kv` formats."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
         n_ctx = (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
                  or getattr(self.engine, "configured_ctx", 0))
@@ -175,6 +176,8 @@ class ServiceCore:
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
                "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+        if self.kv_formats:
+            row["kv"] = dict(self.kv_formats)
         if self.card:
             row["basalt"] = dict(self.card)
         if n_ctx:
@@ -327,6 +330,7 @@ class ServiceCore:
         self.last_timings = None                         # last request's timings
         self.last_request_at = None                      # last request start or finish
         self.started_at = time.time()
+        self.totals_since = self.started_at
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
         self.accounting = self
@@ -362,15 +366,14 @@ class ServiceCore:
         saved = totals_load_file(self.totals_path)
         if saved:
             with self.status_lock:
-                snap = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+                snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
                 merged = totals_add_saved(snap, saved)
                 for k in ("prompt", "reused", "written", "prompt_ms", "decode_ms"):
                     if k in merged:
                         self.totals[k] = merged[k]
                 if "requests" in merged:
                     self.requests_done = merged["requests"]
-                if "since" in merged:
-                    self.started_at = merged["since"]
+                self.totals_since = merged["since"]
             cli_set = pricing_cli or set()
             field_to_cli = {"cost_input_per_million": "cost_in",
                             "cost_output_per_million": "cost_out",
@@ -389,7 +392,7 @@ class ServiceCore:
             return
         from serve.totals import totals_write_file, totals_with_cost
         try:
-            snap = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+            snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
             totals_with_cost(snap, self.cost_input_per_million, self.cost_output_per_million,
                              self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
             # Save the raw cache rates, not the resolved ones: a None rate stays null in the

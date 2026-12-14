@@ -27,7 +27,7 @@ function sbChart(a, lo, hi, accent, limit) {
     + `</svg></div>`;
 }
 /* ---- session figures ---- */
-const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
+const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
 function drawTotals(t) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
@@ -383,12 +383,14 @@ function drawPanes() {
 
 function sessionList(t) {
   const n = t && num(t.requests) ? t : null;
+  const since = n && num(n.since) && n.since > 0
+    ? BTI18N.date(n.since * 1000, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-";
   return `<h3>${esc(BTI18N.t('requests.totals'))}</h3><dl class="kv">`
     + (n ? kv(esc(BTI18N.t('requests.requestsServed')), fmt(n.requests)) + kv(esc(BTI18N.t('requests.tokensWritten')), fmt(n.written)) + kv(esc(BTI18N.t('requests.promptTokens')), fmt(n.prompt)) + kv(esc(BTI18N.t('requests.reusedFromCache')), fmt(n.reused))
       + kv(esc(BTI18N.t('requests.timeReading')), esc(dur(n.prompt_ms))) + kv(esc(BTI18N.t('requests.timeGenerating')), esc(dur(n.decode_ms)))
       + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
       + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
-      + kv(esc(BTI18N.t('requests.uptime')), esc(uptime())) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
+      + kv(esc(BTI18N.t('requests.countingSince')), esc(since)) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 // Stats: the tokens of the recent requests, the last request with the best since the server started, and the totals
 function drawStats(live, reqs) {
@@ -435,13 +437,27 @@ function sbTable(G, H, names) {
   return h + `</div><div class="gpu agg"><div class="gh"><span class="gn">${esc(BTI18N.t('hardware.allGpus', { n: G.length }))}</span></div><div class="gch">`
     + sbLoad(series("util"), mean, esc(BTI18N.t('hardware.meanLoad'))) + sbPower(series("power"), sum("power"), sum("power_limit") || null) + `</div></div>`;
 }
-// a labelled stacked bar: each segment's name and value sit under its start; one too narrow for its label keeps only a tooltip
+// a labelled stacked bar: each segment's name and value sit under its start; one too narrow for its label keeps only a tooltip.
+// The last segment (Free) keeps its label: when it would not fit after the others it sits at the right end, and the labels
+// before it give way to it
 function labelledBar(parts, T, px) {
-  let at = 0, end = -1;
+  let at = 0;
   const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w }; at += w; return c; });
-  segs.forEach(c => { const need = (Math.max(c[0].length, 4) * 7 + 10) / px * 100; c.show = c.at >= end && c.at + need <= 101; c.right = !c.show && c.at + c.w >= 99.9 && 100 - need >= end; if (c.show) end = c.at + need; });
+  const need = c => (Math.max(c[0].length, 4) * 7 + 10) / px * 100;
+  const place = limit => {
+    let end = -1;
+    segs.forEach((c, i) => {
+      const n = need(c), last = i === segs.length - 1, cap = last ? 101 : limit;
+      c.x = c.at + n > cap ? Math.max(cap - n, end) : c.at;          // a label may slide left by a hair to make room
+      c.show = c.at >= end && c.x + n <= cap && c.at - c.x <= 2; c.right = !c.show && last && c.at + c.w >= 99.9 && 100 - n >= end;
+      if (c.show) end = c.x + n;
+    });
+  };
+  place(101);
+  const tail = segs[segs.length - 1];
+  if (tail && !tail.show && !tail.right && tail.at + tail.w >= 99.9) place(100 - need(tail));   // make room for it at the right end
   return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${esc(BTI18N.t('hardware.segmentTitle', { name: c[0], gib: gib(c[2]) }))}"></i>`).join("")}</div>`
-    + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${esc(c[0])}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
+    + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.x.toFixed(2)}%`}"><em>${esc(c[0])}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
 const VP = () => [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];

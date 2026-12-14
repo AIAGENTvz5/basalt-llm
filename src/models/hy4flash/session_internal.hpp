@@ -187,7 +187,8 @@ public:
     std::array<core::ExpertTier*, 2> tiers() const { return {tier_of(0), split_ ? tier_of(1) : nullptr}; }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
-    int64_t kv_bytes() const override;
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
@@ -428,14 +429,7 @@ private:
     // session_moe.cpp
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false);
     // What a card's expert tier leaves free beside its slots.
-    static core::ExpertTier::Reserve tier_reserve() {
-        core::ExpertTier::Reserve r;
-        r.copies = kModuleRoom;
-        r.homes = kPromptRoom + kModuleRoom;
-        r.beside_homes = 1ull << 30;
-        r.modules = kModuleRoom;
-        return r;
-    }
+    static core::ExpertTier::Reserve tier_reserve() { return expert_tier_reserve(); }
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
     void moe_head(int l, int R, bool prompt);

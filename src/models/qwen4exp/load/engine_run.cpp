@@ -237,7 +237,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     bool multi_gpu = split_mode && !split_same;
-    constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
+    constexpr int kPairMib0 = serve::kPipeReserveMib;
     {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
         // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
         const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
@@ -266,7 +266,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
-    basalt::core::qsa_set_kv_q4(o.kv == "q4_0" || o.kv == "nvfp4");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
@@ -492,7 +491,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMib0 = &kPairMib0;
-    context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
     context.rope_cfg = &rope_cfg;
     context.err = &err;
