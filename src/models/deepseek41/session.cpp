@@ -23,6 +23,11 @@ Session::~Session() {
         op_[(size_t) c].reset();
     }
     for (int c = 0; c < nc_; ++c) free_card(c);
+    if (head_q8_) {
+        core::OnDevice here(cs_[(size_t) head_].dev);
+        cudaFree(head_q8_);
+        head_q8_ = nullptr;
+    }
     for (float* h : erow_h_) cudaFreeHost(h);
     if (h_next_) cudaFreeHost(h_next_);
     if (h_emb4_) cudaFreeHost(h_emb4_);
@@ -451,5 +456,19 @@ std::unique_ptr<model::ModelSession> make_session_impl(DsModel& model, std::stri
     if (!s->init(err)) return nullptr;
     return s;
 }
+
+size_t session_vhead_bytes(int n_embd) { return kernels::native_q8_1_bytes(n_embd, kMaxWindow); }
+
+void Session::attach_vhead() {
+    if (head_q8_ || !m_.vhead_proxy() || !m_.vhead_ws()) return;
+    core::OnDevice here(cs_[(size_t) head_].dev);
+    const size_t bytes = session_vhead_bytes((int) g_.n_embd);
+    if (cudaMalloc(&head_q8_, bytes) != cudaSuccess) {
+        head_q8_ = nullptr;
+        cudaGetLastError();
+    }
+}
+
+void attach_session_vhead(model::ModelSession& session) { static_cast<Session&>(session).attach_vhead(); }
 
 }  // namespace basalt::models::deepseek41

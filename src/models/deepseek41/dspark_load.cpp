@@ -34,6 +34,8 @@ DsparkDrafter::Impl::~Impl() {
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
     for (void* p : allocs) cudaFree(p);
+    if (owned_vproxy) cudaFree(owned_vproxy);
+    if (vhead_ws) cudaFree(vhead_ws);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
     if (ev_staged) cudaEventDestroy(ev_staged);
@@ -255,8 +257,10 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     }
     const int head_dev = main.card_device(main.head_card());
     head.type = h->type;
+    const size_t V = (size_t) main.geo().n_vocab;
     if (device == head_dev) {
         head.p = h->ptr;
+        head_on_main = true;
     } else {
         if (!alloc(&head.p, h->bytes)) {
             err = "dspark: out of device memory (output matrix)";
@@ -275,7 +279,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
 
     // scratch
-    const size_t V = (size_t) main.geo().n_vocab;
     float tab[kRopePairs];
     rope_freq_table(RopeParams{}, tab);
     if (!upload(tab, sizeof(tab), (void**) &freq)) return false;
