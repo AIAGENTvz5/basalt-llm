@@ -25,6 +25,7 @@ from serve.service_core import (KEEPALIVE_S, QUEUE_BEAT_S, QUOTE_CONTINUE_MAX, R
 from serve.service_core import (LOG_FIRST_LINES, LOG_MAX_LINES, Outcome, REASONING_CLOSE,  # noqa: F401
                                 REASONING_WRAP_UP, REQUESTS_SHOWN, spill_of)
 from serve.service_load import ServiceLoad
+from serve.service_media import ServiceMedia
 from serve.service_status import ServiceStatus
 from serve.service_prompt import ServicePrompt
 from serve.service_raw import ServiceRaw
@@ -51,7 +52,7 @@ def available_ram_mib() -> int | None:
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
-class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore):
+class Service(ServiceMedia, ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore):
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
         self.pool_gpu = self.gpu_index
@@ -108,23 +109,33 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
+        datas, read_ms, video_read_ms, video_bytes = [], [], [], 0
         try:                                            # before the fifo: a slow source must not hold the turn
             read = iter(self.vision.read(images, image_access)) if images else iter(())
-            datas, video_bytes = [], 0
+            timed = getattr(self.vision, "read_report", None)
+            read_ms = timed() if callable(timed) else []    # each image's fetch and convert time, in the media's order
             for item in media:
                 if item["type"] == "image":
                     datas.append(next(read))
                 else:
+                    t0 = time.monotonic()
                     data = self.vision.read_video(item["source"], image_access)
+                    video_read_ms.append((time.monotonic() - t0) * 1000.0)
                     video_bytes += len(data)
                     if video_bytes > VIDEO_REQUEST_BYTES:
                         raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
                     datas.append(data)
         except ImageRefused as e:
             print(f"[server] error: {e.log_line}", flush=True)
+            self._note_refusal(len(images))             # nothing was read: every picture of the request is refused
+            if DEBUG:                                   # the lines still say which request held the picture
+                self._debug_unread(media, datas, getattr(e, "source_index", None))
             raise
         except ValueError as e:
             print(f"[server] error: {e}", flush=True)
+            self._note_refusal(len(images))
+            if DEBUG:
+                self._debug_unread(media, datas, getattr(e, "source_index", None))
             raise
         held = sum(len(d) for d in {id(d): d for d in datas}.values())
         with self.images_lock:
@@ -148,13 +159,22 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
+                    said = getattr(self.vision, "report", None)
+                    done = len(said()) if callable(said) else 0   # the pictures encoded before the refusal
+                    self._note_refusal(len(images), max(0, len(images) - done))
+                    if DEBUG:                           # the lines say what the request held; the refused one has no figure
+                        self._debug_images(media, datas, read_ms, refused=True, video_read_ms=video_read_ms)
                     raise
         finally:
             with self.images_lock:
                 self.images_waiting -= held
         tokens = sum(r for r in results if isinstance(r, int))
+        video_tokens = sum(r.groups * r.rows for r in results if not isinstance(r, int))
+        self._count_media(len(images), tokens, len(videos), video_tokens)
         print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        if DEBUG:
+            self._debug_images(media, datas, read_ms, video_read_ms=video_read_ms)
         return results
 
     def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
