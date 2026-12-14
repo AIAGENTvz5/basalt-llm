@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 2df52a1ae5e100ff5d5f11598c923fc90529b177e725c70dc9c875b49157a553
+// table sha256 9ab07e7771224d31ea0c7a0cd8a4b56ab449ff083bbd17d91a71c1e0e72ce1ba
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -24,6 +24,7 @@ BASALT_FLAG(conversation_cache_eviction, "--conversation-cache-eviction", Choice
 BASALT_FLAG(conversation_cache_mib, "--conversation-cache-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_min_free_mib, "--conversation-cache-min-free-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_min_tokens, "--conversation-cache-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(conversation_cache_page_lock, "--conversation-cache-page-lock", Choice, true, false, 0x0, 0x0, 0, "on|off", "--conversation-cache-page-lock: on or off", "basalt")
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
