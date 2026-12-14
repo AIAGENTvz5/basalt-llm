@@ -123,15 +123,19 @@ def page_routes(router, shared):
             self._json(200, {"lines": lines, "last": last})
 
         def _sse(self):
+            """Open the stream: SSE, or a JSON array for a streamGenerateContent sent without alt=sse."""
             if self.sse_open:
                 return
             self.sse_open = True
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "application/json" if getattr(self, "stream_json", False)
+                             else "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
             self._cors()
             self.end_headers()
+            if getattr(self, "stream_json", False):
+                self.wfile.write(b"[\n")
 
         def _unknown_model(self, path, name):
             """404 for a name that serves nothing, or no name where several models are configured, in the shape of the

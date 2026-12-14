@@ -28,8 +28,11 @@ from serve.service import QUEUE_BEAT_S, Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
+from serve.handler_gemini import gemini_action, gemini_rest, gemini_routes, GEMINI_GENERATING
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
+from serve.api.gemini import error_body as gemini_error
+from serve.api.gemini_files import Files, Caches
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
@@ -136,8 +139,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     takes `web_port` (the page's, whose origin it lets in), the web one `api_script` (api_origin_script)."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
+    files, caches = Files(), Caches()                       # the Gemini Files API and its cached contents
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, gemini_routes(router, shared, files, caches), page_routes(router, shared),
+                  body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -148,6 +153,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        gemini = False                                      # a Gemini route: its errors and streams take Gemini's shape
+        stream_json = False                                 # a streamGenerateContent sent as a JSON array, not SSE
+        streamed = 0                                        # elements written to that array
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -255,9 +263,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
                         beat = time.monotonic()
                         try:
-                            self._sse()
-                            self.wfile.write(b": keep-alive\n\n")
-                            self.wfile.flush()
+                            self._beat()
                         except OSError:
                             raise ClientGone from None
             self.svc = self.turn.replica
@@ -348,10 +354,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if not shared.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
-            given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+            given = auth[7:].strip() if auth.lower().startswith("bearer ") else (
+                self.headers.get("x-api-key") or self.headers.get("x-goog-api-key") or "")
+            if not given:                                   # Gemini clients also pass the key as ?key=
+                given = (parse_qs(urlsplit(self.path).query).get("key") or [""])[0]
             if key_matches(given, shared.api_key):
                 return True
-            self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
+            if getattr(self, "gemini", False):
+                self._json(401, gemini_error(401, "Missing or invalid API key.", "UNAUTHENTICATED"))
+            else:
+                self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
         @starting_guard
@@ -399,6 +411,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            rest = gemini_rest(self.path)
+            if rest is not None and (not path.startswith("/v1/") or self._goog()):
+                self.gemini = True                         # Gemini's shapes, for its errors too
+                if self._authorized():
+                    try:
+                        self._gemini_get(rest)
+                    except ValueError as e:
+                        self._json(400, gemini_error(400, str(e)))
                 return
             if path == "/api/monitor":
                 if not self._authorized():
@@ -531,12 +552,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_POST(self):
+            rest = gemini_rest(self.path)    # /v1beta/..., and Gemini's own paths under /v1
+            self.gemini = rest is not None or self.path.split("?")[0].startswith(("/v1beta/", "/upload/v1beta/"))
             path = request_path(self.path)   # clients post /v1/messages?beta=true
             if not _serves(path, surface):
                 return self._json(404, {"error": {"message": "not found"}})
             if not self._authorized():
                 return
-            if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+            gem = gemini_action(rest or "")   # (model, action) of models/{model}:{action}; ?alt=sse / ?key= are read later
+            if (path.startswith(("/v1/", "/v1beta/")) or path in ("/tokenize", "/detokenize")) and self._foreign_page():
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
@@ -546,6 +570,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return
             if path == "/api/monitor/clear":
                 return self._json(200, clear_monitor(router.services))
+            if path.startswith("/upload/v1beta/"):         # the Files API: bytes, not a JSON request
+                return self._gemini_upload(path)
             if path == "/unload":                            # unload between requests
                 try:
                     r = router.unload(router.shown())
@@ -574,6 +600,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 req = json.loads(self._body(body_limit) or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if gem[0] is not None and not req.get("model"):
+                    req["model"] = gem[0]            # Gemini names the model in the path, not the body
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
                         raise ValueError('send an empty JSON object, or {"model": NAME}')
@@ -593,6 +621,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         body = {**result.fields, "status": str(result), "reason": result.reason}
                     self._json(code, body)
                     return
+                if rest == "cachedContents":
+                    return self._gemini_cache_create(req)
+                if rest is not None and gem[0] is None:
+                    return self._json(404, gemini_error(404, f"Unknown request url `{self.path.split('?')[0]}`",
+                                                         "NOT_FOUND"))
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -722,7 +755,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") or (
+                        gem[0] is not None and gem[1] in GEMINI_GENERATING):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
@@ -751,6 +785,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._detokenize(req)
                     elif path == "/apply-template":
                         self._apply_template(req)
+                    elif gem[0] is not None:
+                        self._gemini_post(req, gem[0], gem[1])
                     else:
                         family = unimplemented_family(path)   # a family with no route here is not an unknown URL
                         if family is not None:
@@ -763,31 +799,43 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":
                     self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+                elif self.gemini:
+                    self._json(500, gemini_error(500, str(e)))
                 else:
                     self._json(500, {"error": {"type": "server_error", "message": str(e)}})
             except BadBody as e:
                 self.close_connection = True
                 if path == "/v1/responses":
                     self._json(e.status, responses_error_body(str(e)))
+                elif self.gemini:                          # Gemini's own error shape, which its clients parse
+                    self._json(e.status, gemini_error(e.status, str(e)))
                 else:
                     self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ValueError as e:
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
+                elif self.gemini:
+                    self._json(400, gemini_error(400, str(e)))
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
-                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                if self.gemini:
+                    self._json(409, gemini_error(409, str(e), "ABORTED"))
+                else:
+                    self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except ServerStarting as e:
                 self._starting(e)
             except (QueueFull, QueueTimeout) as e:
                 self._queue_refused(e)
             except (GpuBusy, EngineStarting, ModelUnavailable) as e:
-                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                self._json(503, gemini_error(503, str(e)) if self.gemini else
+                           {"error": {"type": "server_error", "message": str(e)}})
             except EngineDied as e:                          # before the answer started
-                self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
+                self._json(503, gemini_error(503, self._died(e)) if self.gemini else
+                           {"error": {"type": "server_error", "message": self._died(e)}})
             except EngineStuck as e:                         # the engine could not be ended
-                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                self._json(503, gemini_error(503, str(e)) if self.gemini else
+                           {"error": {"type": "server_error", "message": str(e)}})
             except ClientGone:                               # it left while queued
                 pass
             finally:
