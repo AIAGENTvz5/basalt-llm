@@ -287,6 +287,32 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places - 1, experts + places) == 0, "a budget one short of the places kept it");
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
+
+    require(basalt::core::detail::derived_pin_budget_allowed(true, 0, true), "bounded pinned auto mode derives a safe budget");
+    require(!basalt::core::detail::derived_pin_budget_allowed(true, 1, true), "an explicit pinned budget is preserved");
+    require(!basalt::core::detail::derived_pin_budget_allowed(true, 0, false), "unbounded platforms keep the existing auto plan");
+    require(!basalt::core::detail::derived_pin_budget_allowed(false, 0, true), "unpinned auto mode does not derive a pin budget");
+    require(basalt::core::detail::budget_drops_lend(false, true, true, 32), "derived pinned budget omits the lend arena");
+    require(!basalt::core::detail::budget_drops_lend(false, false, true, 32), "explicit pinned budget keeps its lend region");
+    require(!basalt::core::detail::budget_drops_lend(false, false, false, 32), "unpinned explicit budget keeps its lend region");
+    require(basalt::core::detail::budget_drops_lend(false, false, true, 0), "unbudgeted pinned path has no lend region");
+}
+
+void test_derived_pin_room() {
+    using basalt::core::detail::derived_pin_room;
+    // ram_tier_room(1000, 100, true) = 875: the 900 above the reserve, less the driver's 1/37th tracking
+    require(derived_pin_room(1000, 0, 100, true) == 875, "no total reading must leave the room in charge");
+    require(derived_pin_room(1000, 1000, 100, true) == 450, "45% of the total must cap a larger room");
+    require(derived_pin_room(1000, 4000, 100, true) == 875, "a total above the room must leave the room in charge");
+    require(derived_pin_room(1000, 4000, 100, false) == 900, "an unpinned room keeps everything above the reserve");
+    require(derived_pin_room(100, 1000, 100, true) == 0, "no RAM above the reserve must leave no room");
+    require(derived_pin_room(90, 1000, 100, true) == 0, "RAM below the reserve must leave no room");
+    // the measured box: 126 GiB in total, 8 GiB of headroom, the free RAM well above the cap
+    constexpr uint64_t kGiB = 1ull << 30;
+    const uint64_t box = derived_pin_room(120 * kGiB, 126 * kGiB, 8 * kGiB, true);
+    require(box == 126 * kGiB * basalt::core::detail::kDerivedPinCapPercent / 100,
+            "the measured box's room must be the 45% cap");
+    require(box < 60 * kGiB, "the cap must fall under the 60 GiB that started on the measured box");
 }
 
 // A 62 GiB machine with swap, one card, a third of the experts left in the file: the tier leaves the OS
@@ -878,6 +904,7 @@ int main() {
         test_home_regions();
         test_complement_plan();
         test_resident_lend_region();
+        test_derived_pin_room();
         test_resident_exchange();
         test_plan_reserve();
         test_ram_tier_room();
