@@ -11,7 +11,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent
 from serve.prompt import PromptText
 from serve.util.text import Detokenizer, StopMatcher, stop_strings
-from serve.service_core import KEEPALIVE_S, QUEUE_BEAT_S, RATE_SAMPLES, done_line, prompt_tokens_seen, request_timings
+from serve.service_core import KEEPALIVE_S, QUEUE_BEAT_S, RATE_SAMPLES, pass_effective, done_line, prompt_tokens_seen, request_timings
 
 
 class ServiceRaw:
@@ -109,6 +109,7 @@ class ServiceRaw:
                         if isinstance(ids, PromptText) and ids.max_new:
                             max_new = ids.max_new
                         cap = max_new - n
+                        pass_last0 = getattr(self.engine, "last", None)
                         gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
                                                    session=session) if emb \
                             else self.engine.generate(prompt, cap, sampling, cancel, session=session)
@@ -175,6 +176,9 @@ class ServiceRaw:
                                 if not cancel.is_set():
                                     raise
                         run_last = getattr(self.engine, "last", None)
+                        _, _, hit_cap = pass_effective(
+                            self.engine, pass_last0, cap, max_new, n, len(seg), drained=drained,
+                        )
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
                             if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
@@ -191,7 +195,7 @@ class ServiceRaw:
                             prompt_ms0 = run_last.get("prompt_ms")
                         if cancel.is_set():
                             finish = "cancel"
-                        elif finish == "length" and n < max_new and self.stopping.is_set():
+                        elif finish == "length" and not hit_cap and self.stopping.is_set():
                             finish = "error"
                             raise EngineDied("the server is stopping")
                         break
