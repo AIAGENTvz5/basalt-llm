@@ -5,7 +5,7 @@ import io
 import time
 
 from serve.engine.console import LINES as CONSOLE_LINES
-from serve.engine.errors import EngineError, split_err
+from serve.engine.errors import EngineError, ResourceUnavailable, split_err
 from serve.prompt import kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
@@ -134,6 +134,8 @@ def request_err(err: str, shown: str | None = None) -> ValueError:
     else EngineError. A prompt the KV pool cannot back is worded as the API words a prompt over the context, on every
     path (a slot's admission has no text prompt to explain it)."""
     code, _, message = split_err(err)
+    if code == "commit_reserve":
+        return ResourceUnavailable(message)
     if shown is None and code == "context_kv_room":
         shown = str(kv_room_error(message))
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)
