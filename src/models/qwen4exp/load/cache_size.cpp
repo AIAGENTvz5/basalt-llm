@@ -8,7 +8,9 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "window_rows.hpp"
+
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
@@ -17,11 +19,25 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
+                        bool one_card) {
+    const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
+    const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
+    const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
+    int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
+                     (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+    if (o.prompt_cache > 0 && one_card)
+        b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) + g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
+             (int64_t) sizeof(float);
+    return b;
+}
+
 void chain_b_off(Context& context, int dev) {
     auto& o = *context.o;
     *context.pipe_batch_want = false;
     o.vram_reserve_mib -= *context.kPairMib0;
     basalt::log::info("basalt generate", "pipe batch: off: experts would leave VRAM (CUDA%d)", dev);
+
 }
 
 int cache_size(Context& context) {
@@ -142,6 +158,16 @@ int cache_size(Context& context) {
         // that allocates it; the CUDA runtime's own memory (graphs, streams, kernel modules) has no shape and is
         // counted as measured (runtime_figures.hpp).
         int64_t late_b = 0, first_b = 0;
+        // The looped adapter's extra passes add device rows the cache sizing did not see: the prompt chunk keeps R's
+        // anchors per pass, and a server's verify windows add the adapter's anchors, its row-kernel scratch and its
+        // LoRA temporaries after the cache is sized, so they come out of the reserve like everything else.
+        if (basalt::core::loop_runs(context.loop, 0, g.n_layers)) {
+            if (prefill_mib > 0)
+                late_b += 2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float);
+            if (o.serve)
+                late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
+        }
+
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         // the verify window's arena as init lays it out for windows of `rows` rows
