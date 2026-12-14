@@ -83,11 +83,16 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     return true;
 }
 
-uint64_t ElasticArray::growth(uint64_t bytes) const {
-    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes <= backed_ || bytes > reserved_) return 0;
+uint64_t ElasticArray::span(uint64_t bytes) const {
+    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes == 0 || bytes > reserved_) return 0;
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     const uint64_t rounded = bytes <= kMax - (step_ - 1) ? (bytes + step_ - 1) / step_ * step_ : reserved_;
-    const uint64_t target = std::min(reserved_, rounded);
+    return std::min(reserved_, rounded);
+}
+
+uint64_t ElasticArray::growth(uint64_t bytes) const {
+    if (bytes <= backed_) return 0;
+    const uint64_t target = span(bytes);
     return target > backed_ ? target - backed_ : 0;
 }
 
@@ -106,8 +111,10 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     if (n == 0) return true;
     const OnDevice on_device(device_);
     const uint64_t want = backed_ + n;
-    const bool paged = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_;
-    if (paged) return ensure_paged(n, keep_free, err, stream, *reservoir);
+    // the first extent decides where the array's pages come from until it holds none again: its extents are all the
+    // reservoir's one-granule pages or all its own mappings
+    if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
+    if (reservoir_) return ensure_paged(n, keep_free, err, stream, *reservoir_);
     if (keep_free > 0) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -155,13 +162,15 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
             }
         }
     }
-    reservoir_ = &res;
     const uint64_t start = backed_;
     const size_t first = extents_.size();
     const auto undo = [&] {   // the pages mapped so far go back; the extents past `first` are this call's
         while (extents_.size() > first) {
             const Extent& e = extents_.back();
-            if (!vmm::unmap_only(base_ + e.off, e.bytes)) unusable_ = true;
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
+                unusable_ = true;
+                return;
+            }
             res.give(e.handle);
             extents_.pop_back();
         }

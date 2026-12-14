@@ -8,12 +8,14 @@
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
@@ -446,7 +448,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const auto up = [&](uint64_t b) { return gran ? (b + gran - 1) / gran * gran : b; };   // each range of a session maps whole granules
     const auto conv_b = [&](int64_t p) { return up(pos_b * (uint64_t) p) + up(ring_b) + up(fixed_b); };
     kv_floor_ = req.kv_floor;
-    const uint64_t floor_b = core::kv_floor_size(req.kv_floor, (int) n_sess, want, conv_b);
+    const core::KvFloorPlan floor_plan{(int) n_sess, want, conv_b};
+    const uint64_t floor_b = floor_plan.bytes(req.kv_floor);
     const uint64_t one_cells = conv_b(want);
     floor_extra_ = floor_b > one_cells ? floor_b - one_cells : 0;
     const uint64_t need = one_conv + floor_extra_;
@@ -467,17 +470,17 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     }
     if (need + tier_least > free_b) {
         if (req.kv_floor == 0)
-            return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights for one " +
-                        "conversation of the whole context, " + std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)");
+            return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
+                                                                " MiB, " + std::to_string(free_b >> 20) +
+                                                                " MiB available; lower --max-context or use --kv fp8")};
         // the floor's pages fit once the rest of the one-conversation need and the tier's least are paid: what the card has
         // left for them
         const uint64_t rest = one_conv - one_cells + tier_least;
         const uint64_t room = free_b > rest ? free_b - rest : 0;
-        return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " with --max-context " + std::to_string(want) + " and " + std::to_string(n_sess) +
-                    " slot" + (n_sess == 1 ? "" : "s") + " needs " + std::to_string((need + tier_least) >> 20) + " MiB beside the weights" +
-                    (tier_least ? " (the expert tier's least " + std::to_string(tier_least >> 20) + " MiB included)" : "") + ", " +
-                    std::to_string(free_b >> 20) + " MiB are free; the largest that fits is --kv-pool " +
-                    std::to_string((long long) core::kv_floor_fit((int) n_sess, want, room, conv_b)) + " (tokens)");
+        return {model::Status::Error, core::refuse_settings("--kv-pool " + core::kv_floor_asked(req.kv_floor, (int) n_sess, want) + " needs " +
+                                                            std::to_string((need + tier_least) >> 20) + " MiB, " +
+                                                            std::to_string(free_b >> 20) + " MiB available; limit is --kv-pool " +
+                                                            std::to_string((long long) floor_plan.fit(room)))};
     }
     ctx_ = want;
     uint64_t experts = 0;
@@ -532,14 +535,15 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     {
         const uint64_t budget = pool_room(), full = least_ + position_bytes() * (uint64_t) ctx_ + rings_bytes();
         if (budget < full)
-            return {model::Status::Error, "gemma4: the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of " +
-                                              "the whole context (" + std::to_string(full >> 20) + " MiB); lower --max-context"};
+            return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(ctx_) + " needs " +
+                                                                std::to_string(full >> 20) + " MiB of KV, " + std::to_string(budget >> 20) +
+                                                                " MiB available; lower --max-context")};
         kv_pool_.pool.set_budget(budget);
         if (kv_floor_ != 0) {   // --kv-pool full|N: the floor's pages are held now, the tier having left room for them
             const int slots = (int) sessions.size();
             const auto conv = [&](int64_t p) { return sessions.front()->kv_floor_bytes(0, p); };
             std::string e;
-            if (!core::hold_kv_floor(kv_pool_, kv_floor_, {std::max(req.sessions, 1), ctx_, conv}, budget, "gemma4", e, 0, true))
+            if (!core::hold_kv_floor(kv_pool_, kv_floor_, {std::max(req.sessions, 1), ctx_, conv}, budget, "", e, 0, true))
                 return {model::Status::Error, e};
             if (!core::check_kv_floors({{&kv_pool_, (uint64_t) slots * kSessionGraphs}}, e)) return {model::Status::Error, e};
         }
@@ -610,6 +614,109 @@ void Gemma4Model::refill() {
                            err.c_str());
         std::abort();
     }
+}
+
+}  // namespace basalt::models::gemma4
+
+namespace basalt::models::gemma4 {
+
+// The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table, its context check against what
+// they leave, and the expert tier's homes (open_tier) from the room past the context's need.
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+    const model::LoadRequest& req = ask.req;
+    if (ask.cards.size() != 1) {
+        p.reason = "gemma4: the dry run covers one card";
+        return;
+    }
+    Pack pack;
+    std::string err;
+    if (!open_pack(req.paths.front(), pack, err)) {
+        p.reason = "gemma4: " + err;
+        return;
+    }
+    const Geometry& g = pack.geo;
+    const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
+    const KvType kv = ask.kv == "fp8" ? KvType::F8 : KvType::F16;
+    const bool drafter = req.spec >= 2 && g.drafter.present;
+    p.kv = ask.kv;
+    p.context = want;
+    p.longest = g.context_length;
+    model::CardMemory c;
+    c.device = ask.cards[0].device;
+    c.role = "main";
+    c.free = ask.cards[0].free;
+    c.total = ask.cards[0].total;
+    // every tensor of the text stack goes to the card one allocation each; the embedding to mapped host memory, the
+    // assistant drafter's only when it drafts
+    for (const auto& [name, t] : pack.tensors) {
+        if (name == "token_embd.weight") {
+            p.host.pinned += t.bytes;
+            continue;
+        }
+        if (name.starts_with("assistant.") && !drafter) continue;
+        c.weights += core::cuda_malloc_bytes(t.bytes);
+    }
+    c.weights += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the router input's norm of ones
+    for (int kind = 0; kind < 2; ++kind) {   // the rotary tables of the two layer kinds
+        const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
+        const int hd = g.shape(l).hd;
+        c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(hd, want) * 4);
+    }
+    const TensorRef* down0 = pack.find("blk.0.ffn_down.weight");
+    if (!down0 || down0->shape.size() != 2) {
+        p.reason = "gemma4: blk.0.ffn_down.weight is missing";
+        return;
+    }
+    const int64_t n_ff_pad = (int64_t) down0->shape[0];
+    const bool mlp_nvfp4 = down0->type == kTypeNvfp4Planes;
+    bool mxfp8 = false;
+    for (const ExpertLayer& el : pack.experts) mxfp8 = mxfp8 || el.gu_type == kTypeMxfp8;
+    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
+    c.reserve = (uint64_t) reserve.mib * kMiB;
+    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+    const uint64_t shared = shared_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, (int) n_sess);
+    const uint64_t conv = kSessionOwn + (session_bytes(g, want, kv) - kSessionFixed);
+    const uint64_t need = shared + c.reserve + conv;
+    c.workspace = shared;
+    c.kv_full = conv;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) {
+            const LayerShape s = g.shape(l);
+            c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+        }
+    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+        p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+    } else if (c.weights > c.free) {
+        p.why = "gemma4: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
+                std::to_string(c.free >> 20) + " MiB are free";
+    } else if (need > free_b) {
+        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
+                std::to_string(free_b >> 20) + " MiB available; lower --max-context or use --kv fp8";
+    }
+    if (g.moe()) {   // open_tier: h homes in every layer beside two layers' staging of the other experts
+        uint64_t one_each = 0, slot = 0, blobs = 0;
+        for (const ExpertLayer& el : pack.experts) {
+            const uint64_t s = (el.blob_bytes + 255) / 256 * 256;
+            one_each += s;
+            slot = std::max(slot, s);
+            blobs += el.blob_bytes;
+        }
+        const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * slot;
+        int64_t h = left > all && one_each > 2 * slot ? (int64_t) ((left - all) / (one_each - 2 * slot)) : 0;
+        h = std::min<int64_t>(h, g.n_expert);
+        if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
+        if (!p.why.empty()) h = 0;
+        p.experts_total = (int64_t) g.n_expert * g.n_layers;
+        p.experts_total_bytes = blobs * (uint64_t) g.n_expert;
+        c.experts = c.experts_full = h * g.n_layers;
+        c.expert_bytes = (uint64_t) h * one_each;
+        c.workspace += 2 * (uint64_t) (g.n_expert - h) * slot;   // a prompt's staging of the experts in RAM
+        p.host.experts = p.experts_total - c.experts;
+        p.host.expert_bytes = blobs * (uint64_t) (g.n_expert - h);
+    }
+    p.cards.push_back(c);
+    p.host.available = ask.host_available;
 }
 
 }  // namespace basalt::models::gemma4

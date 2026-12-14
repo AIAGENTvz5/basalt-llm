@@ -31,13 +31,17 @@ struct SharedKvPool {
     KvFloorCard floor_card;
     /// The pages of one conversation of the whole context on this card, set when a floor is held (ExpertTierSpec::kv_floor_one_conv).
     uint64_t floor_one_conv = 0;
-    /// Holds `bytes` of the current device as the floor (--kv-pool full|N), before any session backs a position. False
-    /// with `err` when the driver has no virtual memory management or the card cannot give them.
+    /// Makes the reservoir the page source of the current device's sessions before the floor is held, for a model whose
+    /// sessions back positions while it loads (KvReservoir::open). False with `err` without virtual memory management.
+    bool open_reservoir(std::string& err);
+    /// Holds `bytes` of the current device as the floor (--kv-pool full|N): before any session backs a position, or after
+    /// open_reservoir, the pages its sessions took since counting toward it. False with `err` when the driver has no virtual
+    /// memory management or the card cannot give them.
     bool hold_floor(uint64_t bytes, std::string& err);
 };
 
 /// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) out of the pool's `budget` and what
-/// the card has free beyond `after`, the bytes the start still places on it once the floor is held (the expert tier's least
+/// the card has free (the pages an opened reservoir already has counted in) beyond `after`, the bytes the start still places on it once the floor is held (the expert tier's least
 /// placement and what is staged before it; kv_floor_room). A floor past that room is refused with the numbers and the
 /// largest count of tokens that fits (the floor is never cut to what fits). With `defer` it is not refused here: nothing is
 /// held, the start goes on and check_kv_floors refuses it once the slots are made, the count it names counting their
@@ -98,7 +102,8 @@ public:
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
     uint64_t growth(int64_t positions) const;
     /// The device bytes of pages a session maps to back `positions` positions from nothing, allocation rounding included: its
-    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages. The size of a KV floor.
+    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages, whatever is backed now.
+    /// The size of a KV floor: 0 without virtual memory management, where the caches are allocated whole when they are made.
     uint64_t pages_growth(int64_t positions) const;
     /// False once a cache's map, clear or release could not be confirmed (ElasticArray::usable).
     bool usable() const;
