@@ -316,7 +316,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
             self.status["queued"] += 1
             if not par:
                 self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
-                                              "model": getattr(self.request_ctx, "model", None) or self.model,
+                                              "model": self.request_model,
                                               "prompt_tokens": len(ids), "started": time.time()}
         try:
             try:
@@ -372,7 +372,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                   window_tokens=None,
                                   max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                                   api="anthropic" if path == "/v1/messages" else "openai",
-                                  model=getattr(self.request_ctx, "model", None) or self.model)
+                                  model=self.request_model)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
@@ -487,6 +487,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     # the engine checked this pass's cap, which a thinking budget may have lowered:
                                     # the whole cap must fit before a token goes out, as an id prompt's does
                                     ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                                    ctx = self.request_context(ctx)
                                     if not ids.clip and ctx > 0 and ids.n + CTX_SLACK + max_new > ctx:
                                         raise overflow_error(ids.n, max_new, ctx)
                                     if ids.max_new and ids.max_new < cap:
@@ -498,8 +499,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     # unclipped and max_new stayed at ctx - CTX_SLACK; lower it to the actual room left
                                     # after ids.n so a wrap-up continuation pass does not overflow the context (#595).
                                     if ids.clip:
-                                        ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
-                                        room = ctx_now - CTX_SLACK - ids.n
+                                        room = ctx - CTX_SLACK - ids.n
                                         if room >= 1:
                                             max_new = min(max_new, n_pass0 + room)
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
