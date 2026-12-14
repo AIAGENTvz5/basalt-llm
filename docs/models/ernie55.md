@@ -70,14 +70,15 @@ residuals, and hybrid attention:
 
 ## Cards
 
-`gpu` names 1 to 4 cards ([GPUs](../configuration/gpus.md)):
+`gpu` names 1 to 6 cards ([GPUs](../configuration/gpus.md)):
 
 - **One card (`"gpu": "0"`):** dense weights, KV cache, and the hottest routed experts sit on GPU 0; the remaining experts live
   in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels) in parallel with GPU 0.
-- **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 4 cards (main + 3 peers). Each peer holds a contiguous block of MoE
+- **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 6 cards (main + 5 peers). Each peer holds a contiguous block of MoE
   layers' experts, computes its resident experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and
-  splits prompt MoE work 50/50 via `PeerShare` (with cross-layer `PeerShare::prepare()` read-ahead). Best for strongly asymmetric
-  pairs (such as a large main card with a smaller/slower peer) or 3 to 4 cards.
+  splits each prompt layer's MoE work with the peer that owns that layer's block: the peer computes its own experts and a share of
+  the RAM ones over its own link, priced from each card's link and SM clock (`ExpertTier::peer_take`). Best for strongly asymmetric
+  pairs (such as a large main card with a smaller/slower peer) or 3 to 6 cards.
 - **Split (`"gpu": "0,1", "gpu-mode": "split"`):** two-card layer split. Card 0 runs embeddings and layers `0..cut-1`, Card 1 runs
   layers `cut..42` together with the output head, sampling, and the DSpark drafter (`cut <= 40` when drafting); each card runs its
   own expert tier and `DecodeMoe` graph over one shared CPU expert pool, and the 4-stream mHC state crosses the cut via P2P (or
@@ -155,3 +156,28 @@ The model runs one slot and takes no slot flag (`--max-running`).
 | **Decode @ `16K / 24K` ctx** | **40.9 / 42.0 t/s** | `ctx=65536` |
 | **DSpark Draft Latency** | **4.27 ms** | `conv --spec 3` |
 | **CPU MXFP4 Kernel (1-thread, 2-tok down)** | **700 µs (8.95 GB/s)** | **8.3×** vs. ggml (`5805 µs`), bitwise `memcmp == 0` |
+
+### Six-Card (`--gpu all --gpu-mode peer`, `--kv fp8`, `power limit 176 W`)
+
+- **Hardware:** 6× NVIDIA RTX 5060 Ti (16 GB each, GB206, SM 12.0), Intel Core i7-14700K (20 cores, 28 threads), 93 GiB RAM, ASRock PG 1600G 1600 W PSU.
+- **Profile:** validated OC+UV through NVML clock offsets and locked clocks: GPUs 0, 1, 2, 3 and 5 run core +350 / memory +5400 with a 2700 MHz lock; GPU 4 (VBIOS `…80.07`, the odd board) runs core +150 / memory +2600 with no lock. Every card is capped at 176 W. The harness records about 112–116 W per card under load; the offsets are volatile and its boot units re-apply them after a driver reload.
+- **Footprint:** `152.6 GiB` loaded in `30 s` (`basalt-bench`); a CLI run placed `78.41 GiB` on the six cards, a `49.2 GiB` RAM expert tier, and left `16.5 GiB` in the pack file.
+
+#### `basalt-bench` (`power limit 176 W`, `--gpu all --gpu-mode peer`, `--kv fp8`)
+
+| Test | Throughput | Accept % | Draft Len |
+|---|---:|---:|---:|
+| `pp16384` | **745 t/s** | — | — |
+| `pp65536` | **659 t/s** | — | — |
+| `tg conv` | **43.7 t/s** | 59.6% | 2.35 |
+| `tg struct` | **86.2 t/s** | 99.4% | 6.71 |
+| `tg prose` | **45.0 t/s** | 56.2% | 2.04 |
+
+#### Long-context CLI (`power limit 176 W`, `--gpu all --gpu-mode peer`, `--kv fp8`, `--max-context 1048576`)
+
+| Workload | Throughput | Details |
+|---|---:|---|
+| **Prefill, 8,191 tokens (`R=8192`)** | **769.8 t/s** | `10,641 ms`; the five peer cards computed `12,698` experts (`2,537,280` rows), `peer_wait=0 ms` |
+| **Decode, 32 tokens** | **17.7 t/s** | `1,803 ms`; `17/98` drafts accepted, `2.21` tokens/window; `62.4%` of expert lookups on peer cards |
+
+Single runs; the `basalt-bench` values are cold per fixture, the CLI values are not an A/B comparison.
