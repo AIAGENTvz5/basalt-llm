@@ -33,6 +33,12 @@ void prefer_oom_victim();
 /// such knob.
 bool keep_full_speed();
 
+/// Lifts this process out of a background start's priorities: a below-normal or idle CPU priority class goes to
+/// normal, and a memory priority below normal goes to normal. Windows' Task Scheduler starts a task's program that way
+/// by default; under memory pressure the low memory priority makes the engine's pages the first ones moved to the page
+/// file, and decode then waits on the disk. Returns whether anything was raised; false on every other OS.
+bool leave_background_priority();
+
 /// Gives this process its own row in Windows' battery usage (Settings > System > Power & battery), named by the
 /// program's version block. Windows lists a process there only if it has a visible top-level window, and adds the
 /// energy of a windowless one to "System". The window is 1x1, cloaked (never drawn) and a tool window (no taskbar
