@@ -53,7 +53,8 @@ jobs:
           builtin=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake)
           [ -n "$builtin" ] || { echo "no BASALT_BUILTIN_MODELS in cmake/models.cmake" >&2; exit 1; }
           to_json() { python3 -c 'import json,sys; print(json.dumps(sorted(set(sys.argv[1:]))))' "$@"; }
-          all_models=$(to_json $builtin)
+          read -ra builtin_models <<< "$builtin"
+          all_models=$(to_json "${builtin_models[@]}")
           if [ "$EVENT" != pull_request ]; then
             echo "native=true" >> "$GITHUB_OUTPUT"
             echo "models=$all_models" >> "$GITHUB_OUTPUT"
@@ -83,7 +84,8 @@ jobs:
           elif [ "$shared_native" = true ] || [ -z "$touched_models" ]; then
             models="$all_models"
           else
-            models=$(to_json $touched_models)
+            read -ra touched <<< "$touched_models"
+            models=$(to_json "${touched[@]}")
           fi
           echo "native=$native" | tee -a "$GITHUB_OUTPUT"
           echo "models=$models" | tee -a "$GITHUB_OUTPUT"
@@ -95,6 +97,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Workflow files
+        uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
       - name: Platform boundary
         run: tools/check_platform_boundary.sh
       - name: Engine log lines
@@ -125,6 +131,9 @@ jobs:
       - name: Migration tests
         run: python -m unittest discover -s tools/migrations -p "test_*.py"
 
+  # build-test runs the matrix when a build is needed; build-test-stub below reports the skip when none is, so a
+  # pull request that changes only Python or docs shows why no build ran. ci-ok accepts a skipped job, and the
+  # ruleset requires ci-ok alone, so the stub neither gates nor is required.
   build-test:
     needs: changes
     if: needs.changes.outputs.native == 'true'
@@ -214,6 +223,14 @@ jobs:
           name: test-logs-${{ matrix.os }}
           path: build/Testing/Temporary/
           if-no-files-found: ignore
+
+  build-test-stub:
+    needs: changes
+    if: needs.changes.outputs.native != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "no native code changed; the build-test matrix is skipped on purpose"
 
   # A build of one model compiles and tests none of the others (-DBASALT_MODELS).
   build-single-model:
